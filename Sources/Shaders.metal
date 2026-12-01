@@ -3,9 +3,26 @@
 //   ~/Library/Application Support/SmokeMirrors/Shaders.metal
 // and edit it; it is loaded instead of the bundled copy on next start.
 //
-// Two scenes, crossfaded by u.sceneMix (0 = Smoke & Mirrors, 1 = Stargate):
-//   fscene: feedback buffer: the smoke scene's light trails, or the slit-scan corridor
-//   fpost:  drawn fresh every frame: smoke + shockwave, or the slit glow; then grading
+// A "journey" of chapters, two at a time while they crossfade (A -> B by u.mix):
+//   0 Smoke & Mirrors   the original: kaleidoscopic smoke, spectrum rays, polygon shockwaves
+//   1 Star Gate         slit-scan corridor; artwork types after the film's (op art, moire, circuits, ...)
+//   2 Cloud Tank        ink-in-water nebulae advected by curl noise, stars, flares; optional Jewels
+//   3 Landscapes        false-colour aerial flyover with optical-printer style colour plates
+//   4 Alignment         prelude: a gas giant and its moons drifting into line, a gate opening
+//   5 Feedback          Hydra-inspired patches: the last frame modulates its own sampling
+//
+// Feedback operators (any chapter can dial them in; ideas from Hydra's modulate / modulateRotate /
+// modulateScale / modulateHue / colorama / posterize / diff, reimplemented here):
+//   modAmt   offset each pixel's lookup by last frame's colour (crawl, melt)
+//   modRot   rotate the lookup by an amount set by colour (brightness-dependent swirl)
+//   modScale zoom the lookup by brightness (fractal blooms)
+//   modHue   push the lookup along colour-channel differences (colour edges flow like liquid)
+//   colorama hue-rotate the feedback every frame (compounding rainbow trails)
+//   posterize quantise the feedback (contour bands)
+//   diffMix  |new - feedback| instead of new + feedback (recursive inversions)
+//
+//   fscene: feedback buffer (each chapter decides how much of last frame it keeps)
+//   fpost:  composite + grade
 
 #include <metal_stdlib>
 using namespace metal;
@@ -13,10 +30,20 @@ using namespace metal;
 struct U {
     float time, dt, resX, resY;
     float bass, mid, high, level;
-    float beat, sinceBeat, segments, rot;
-    float fbRot, zoom, decay, flash;
-    float hue, fade, mirror, present;
-    float sceneMix, travel, sgVariant, pad;
+    float beat, sinceBeat, flash, hue;
+    float fade, mirror, present, mix;
+};
+
+struct SceneP {
+    float id, orient, texA, texB;
+    float texMix, plateA, plateB, plateMix;
+    float travel, speed, jewels, hueOff;
+    float zoom, decay, fbRot, turb;
+    float rise, curl, keep, gain;
+    float segments, rot, progress, cool;
+    float ca, bloomK, pad0, pad1;
+    float modAmt, modRot, modScale, modHue;
+    float colorama, posterize, diffMix, postAmt;
 };
 
 struct VOut {
@@ -70,6 +97,38 @@ static inline float fbm(float2 p, int oct) {
     return s;
 }
 
+static inline float2 rot2(float2 v, float a) {
+    float c = cos(a), s = sin(a);
+    return float2(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+static inline float luma(float3 c) { return dot(c, float3(0.3, 0.59, 0.11)); }
+
+static inline float3 rgb2hsv(float3 c) {
+    float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    float4 p = c.g < c.b ? float4(c.bg, K.wz) : float4(c.gb, K.xy);
+    float4 q = c.r < p.x ? float4(p.xyw, c.r) : float4(c.r, p.yzx);
+    float d = q.x - min(q.w, q.y);
+    return float3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-10)), d / (q.x + 1e-10), q.x);
+}
+
+static inline float3 hsv2rgb(float3 c) {
+    float3 p = abs(fract(c.xxx + float3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return c.z * mix(float3(1.0), saturate(p - 1.0), c.y);
+}
+
+static inline float2 screenP(float2 uv, constant U &u) {
+    return float2((uv.x - 0.5) * (u.resX / u.resY), 0.5 - uv.y);   // y up, height = 1
+}
+
+// Deep, saturated cosine palette for the 2001 chapters.
+static inline float3 sgPal(float t) {
+    float3 c = 0.5 + 0.5 * cos(6.2831853 * (t + float3(0.0, 0.33, 0.67)));
+    return c * c * 1.3;
+}
+
+// ================================================================ 0: Smoke & Mirrors (the original)
+
 static inline float3 accentColor(float hue) {
     return mix(kHot, kAmber, 0.5 + 0.5 * sin(hue * 6.2831853));
 }
@@ -79,37 +138,28 @@ static inline float3 specColor(float x, float hue) {
     return mix(c, kSilver, smoothstep(0.65, 1.0, x));
 }
 
-static inline float2 screenP(float2 uv, constant U &u) {
-    return float2((uv.x - 0.5) * (u.resX / u.resY), 0.5 - uv.y);   // y up, height = 1
-}
-
 struct Kal { float2 kp; float fi; float ka; float seg; };
 
-// Fold the plane into N mirrored wedges (the mirrors).
-static inline Kal kaleido(float2 p, constant U &u) {
+static inline Kal kaleido(float2 p, float segments, float rot) {
     Kal k;
-    float N = max(u.segments, 2.0);
+    float N = max(segments, 2.0);
     k.seg = 2.0 * M_PI_F / N;
-    float a = atan2(p.y, p.x) + u.rot;
+    float a = atan2(p.y, p.x) + rot;
     float ka = a - k.seg * floor(a / k.seg);
-    k.ka = abs(ka - 0.5 * k.seg);                  // [0, seg/2]
+    k.ka = abs(ka - 0.5 * k.seg);
     k.kp = length(p) * float2(cos(k.ka), sin(k.ka));
-    k.fi = k.ka / (0.5 * k.seg);                   // 0 = wedge centre, 1 = mirror seam
+    k.fi = k.ka / (0.5 * k.seg);
     return k;
 }
 
 static inline float breathe(constant U &u) { return 0.004 * sin(u.time * 1.3); }
 static inline float ringR0(constant U &u) { return 0.15 + 0.035 * u.bass + 0.04 * u.beat + breathe(u); }
 
-// ================================================================ scene 1: Smoke & Mirrors
-
-// Light emitted into the trail buffer: mirrored spectrum rays and glints.
-static float3 smokeEmission(float2 p, constant U &u, constant float *spec) {
+static float3 smokeEmission(float2 p, constant U &u, constant SceneP &s, constant float *spec) {
     float r = length(p);
     float t = u.time;
-    Kal k = kaleido(p, u);
-
-    float N = max(u.segments, 2.0);
+    Kal k = kaleido(p, s.segments, s.rot);
+    float N = max(s.segments, 2.0);
     float NB = floor(clamp(100.0 / N, 6.0, 16.0));
     float bi = min(floor(k.fi * NB), NB - 1.0);
     float bf = fract(k.fi * NB);
@@ -124,8 +174,6 @@ static float3 smokeEmission(float2 p, constant U &u, constant float *spec) {
     float3 rayCol = specColor(k.fi, u.hue);
     float3 emiss = rayCol * barMask * radial * mix(1.0, 0.3, along) * (0.35 + 0.7 * sv);
     emiss += rayCol * barMask * exp(-abs(r - (R0 + L)) * 260.0) * 1.2 * sv;
-
-    // glints on the highs
     float2 g = k.kp * 26.0;
     float2 gf = fract(g) - 0.5;
     float h = hash21(floor(g) + 11.0);
@@ -135,14 +183,11 @@ static float3 smokeEmission(float2 p, constant U &u, constant float *spec) {
     return emiss;
 }
 
-// Everything drawn fresh on top of the trails: smoke, shockwave, seams, flash.
-static float3 smokeComposite(float2 p, float3 trailsAndBloom, constant U &u) {
+static float3 smokeComposite(float2 p, float3 trailsAndBloom, constant U &u, constant SceneP &s) {
     float r = length(p);
     float t = u.time;
-    Kal k = kaleido(p, u);
+    Kal k = kaleido(p, s.segments, s.rot);
     float3 accent = accentColor(u.hue);
-
-    // smoke: domain-warped fbm in mirrored space; thin tendrils + soft body, lit red from the centre
     float2 sp = k.kp * 2.2;
     float tt = t * 0.06;
     float2 w1 = float2(fbm(sp + float2(0.0, tt * 2.0), 4),
@@ -155,125 +200,481 @@ static float3 smokeComposite(float2 p, float3 trailsAndBloom, constant U &u) {
     smokeTint = mix(smokeTint, kSilver, smoothstep(0.7, 0.95, f) * u.high);
     float3 smoke = smokeTint * (0.18 * body + 0.55 * tendril) * (0.22 + 0.9 * light + 0.35 * u.level);
     smoke *= smoothstep(1.4, 0.12, r);
-
     float R0 = ringR0(u);
     float3 col = kBlack + kWine * 0.10 * smoothstep(1.0, 0.0, r);
     col += smoke;
     col += trailsAndBloom;
-
-    // polygon shockwave on each kick (the N-gon matches the mirror count)
     float rw = R0 + u.sinceBeat * 0.9;
     float sd = abs(k.kp.x - rw);
     float sw = (exp(-sd * 180.0) + 0.25 * exp(-sd * 25.0)) * exp(-u.sinceBeat * 3.2);
     col += mix(accent, kSilver, 0.35) * sw * 0.9;
-
-    // silver mirror seams
     float seamD = r * (0.5 * k.seg - k.ka);
     col += kSilver * exp(-seamD * 700.0) * (0.02 + 0.10 * u.high) * smoothstep(R0, R0 + 0.2, r);
-
-    // section-change flash
     col += accent * u.flash * 0.18 * smoothstep(1.1, 0.0, r);
     return col;
 }
 
-// ================================================================ scene 2: Stargate (slit-scan corridor)
+// ================================================================ colour plates (optical-printer filters)
 
-static inline float3 sgPal(float t) {
-    float3 c = 0.5 + 0.5 * cos(6.2831853 * (t + float3(0.0, 0.33, 0.67)));
-    return c * c * 1.3;                                       // squared: deeper, more saturated
+static float3 plateOne(float3 c, int id, float hue) {
+    float l = luma(c);
+    switch (id % 5) {
+        case 1: return c.brg;                                                              // channel swap
+        case 2: { float3 q = floor(pow(saturate(c), float3(0.6)) * 5.0) / 5.0;                          // posterised
+                  return pow(q, float3(1.0 / 0.6)) * 1.2; }
+        case 3: { float3 h = rgb2hsv(max(c, 0.0));                                       // inverted hues, extra saturation
+                  return hsv2rgb(float3(fract(h.x + 0.5), min(1.0, h.y * 1.4), h.z)); }
+        case 4: return abs(sin(c * 3.14159 * 1.25)) * (0.4 + 0.6 * smoothstep(0.0, 0.3, l)); // solarised
+        default: return c;
+    }
 }
 
-// Orientation: variants 1 and 3 turn the slit vertical (walls left and right).
-static inline float2 slitSpace(float2 p, constant U &u) {
-    return (int(u.sgVariant + 0.5) & 1) ? float2(p.y, p.x) : p;
+static float3 applyPlate(float3 c, constant SceneP &s, float hue) {
+    float3 a = plateOne(c, int(s.plateA + 0.5), hue);
+    if (s.plateMix < 0.001) return a;
+    return mix(a, plateOne(c, int(s.plateB + 0.5), hue), s.plateMix);
 }
 
-// Two planes of light rushing out of a slit at the centre.
-// q.y is the distance from the slit: depth z = 0.5 / |q.y|, and the planes scroll by u.travel.
-static float3 stargate(float2 p, constant U &u, constant float *spec) {
-    bool terrain = (int(u.sgVariant + 0.5) & 2) != 0;
-    float2 q = slitSpace(p, u);
-    float a = abs(q.y);
-    float side = q.y >= 0.0 ? 1.0 : -1.0;
-    float z = 0.5 / max(a, 0.002);
-    float x = q.x * z;
-    float zz = z + u.travel;
-    float3 c;
-    if (!terrain) {
-        // many thin lanes of streaming light on black; lane brightness follows the spectrum
-        // (bass near the middle, highs toward the outside)
+// ================================================================ 1: Star Gate (slit-scan corridor)
+
+static inline float2 slitSpace(float2 p, float orient) { return orient > 0.5 ? float2(p.y, p.x) : p; }
+
+// The artwork pulled past the slit. Types follow the film's sources:
+// 0 light lanes, 1 op art, 2 printed circuits, 3 moire, 4 architecture, 5 landscape walls.
+static float3 corridorArt(int type, float x, float zz, float side, constant U &u, constant SceneP &s,
+                          constant float *spec) {
+    float hue = u.hue + s.hueOff;
+    float sv = spec[int(min(abs(x) / 4.5, 1.0) * 63.0)];
+    switch (type % 6) {
+    case 0: {
         float lx = x * 9.0;
         float li = floor(lx), lf = lx - li;
-        float sv = spec[int(min(abs(li + 0.5) / 40.0, 1.0) * 63.0)];
+        float svl = spec[int(min(abs(li + 0.5) / 40.0, 1.0) * 63.0)];
         float streak = smoothstep(0.45, 0.95, vnoise(float2(li * 3.7 + side * 9.1, zz * 0.5)));
         float core = exp(-abs(lf - 0.5) * 9.0);
         float fil = pow(vnoise(float2(x * 40.0, zz * 0.15)), 6.0);
-        float3 tint = sgPal(li * 0.031 + zz * 0.01 + u.hue + side * 0.3);
-        c = tint * (core * streak * (0.2 + 1.8 * sv) + fil * (0.3 + 1.5 * u.high));
-        c += sgPal(u.hue + side * 0.3 + 0.5) * 0.025;                       // faint haze on the planes
-    } else {
-        // false-colour landscape: posterised height bands, black valleys, glowing contour lines
+        float3 tint = sgPal(li * 0.031 + zz * 0.01 + hue + side * 0.3);
+        return tint * (core * streak * (0.2 + 1.8 * svl) + fil * (0.3 + 1.5 * u.high))
+             + sgPal(hue + side * 0.3 + 0.5) * 0.025;
+    }
+    case 1: {
+        float w = sin(x * 5.0 + 2.2 * sin(zz * 0.22 + x * 0.35) + side);
+        float band = smoothstep(0.55, 0.9, abs(w));
+        float3 tint = sgPal(floor(x * 5.0 / 3.14159) * 0.11 + hue + zz * 0.008);
+        return tint * band * (0.12 + 1.3 * sv);
+    }
+    case 2: {
+        float2 g = float2(x * 3.0, zz * 0.9);
+        float2 id = floor(g), f = fract(g);
+        float h = hash21(id + float2(side * 17.0, 0.0));
+        float along = smoothstep(0.07, 0.0, abs(f.x - 0.5)) * step(h, 0.65);
+        float across = smoothstep(0.07, 0.0, abs(f.y - 0.5)) * step(0.45, h);
+        float pad = smoothstep(0.2, 0.12, length(f - 0.5)) * step(0.8, h);
+        float pulse = 0.5 + 0.5 * sin(zz * 2.0 - u.time * 6.0 + h * 20.0);
+        float3 tint = sgPal(h * 0.4 + hue + side * 0.25);
+        return tint * (max(along, across) * (0.3 + 0.7 * pulse) + pad * 1.6) * (0.2 + 1.4 * sv);
+    }
+    case 3: {
+        float g1 = sin(x * 16.0 + zz * 0.3);
+        float g2 = sin(x * 16.8 - zz * 0.25 + 0.4 * sin(zz * 0.05));
+        float m = pow(0.5 + 0.5 * g1 * g2, 4.0);
+        return sgPal(x * 0.05 + zz * 0.006 + hue) * m * (0.2 + 1.3 * sv);
+    }
+    case 4: {
+        float2 g = float2(x * 1.6, zz * 0.55);
+        float2 id = floor(g), f = fract(g);
+        float h = hash21(id + float2(0.0, side * 5.0));
+        float frame = max(smoothstep(0.04, 0.0, min(f.x, 1.0 - f.x)), smoothstep(0.04, 0.0, min(f.y, 1.0 - f.y)));
+        float win = step(0.2, f.x) * step(f.x, 0.8) * step(0.25, f.y) * step(f.y, 0.75) * step(0.45, h);
+        return sgPal(h * 0.3 + hue + 0.1) * (frame * 0.4 + win * (0.25 + 1.5 * sv));
+    }
+    default: {
         float hgt = fbm(float2(x * 1.1, zz * 0.9) + float2(0.0, side * 7.3), 5);
         float k = 6.0 + 4.0 * u.bass;
         float poster = floor(hgt * k) / k;
         float contour = smoothstep(0.44, 0.5, abs(fract(hgt * k) - 0.5));
         float land = smoothstep(0.32, 0.55, hgt);
-        c = sgPal(poster * 1.5 + u.hue + side * 0.2) * land * (0.12 + 0.3 * u.level)
-          + sgPal(u.hue + poster + 0.5) * contour * land * (0.25 + 1.2 * u.high + 0.5 * u.bass);
+        return sgPal(poster * 1.5 + hue + side * 0.2) * land * (0.12 + 0.3 * u.level)
+             + sgPal(hue + poster + 0.5) * contour * land * (0.25 + 1.2 * u.high + 0.5 * u.bass);
     }
-    // far away the pattern would alias: melt it into its average colour
-    float3 avg = sgPal(u.hue + side * 0.3) * 0.06;
-    c = mix(avg, c, smoothstep(45.0, 10.0, z));
-    // each kick: a gate of light leaves the slit and rushes past you
-    float zr = 1.0 + 40.0 * exp(-u.sinceBeat * 2.2);
+    }
+}
+
+static float3 corridor(float2 p, constant U &u, constant SceneP &s, constant float *spec) {
+    float2 q = slitSpace(p, s.orient);
+    float a = abs(q.y);
+    float side = q.y >= 0.0 ? 1.0 : -1.0;
+    float z = 0.5 / max(a, 0.002);
+    float x = q.x * z;
+    float zz = z + s.travel;
+    float3 c = corridorArt(int(s.texA + 0.5), x, zz, side, u, s, spec);
+    if (s.texMix > 0.001) c = mix(c, corridorArt(int(s.texB + 0.5), x, zz, side, u, s, spec), s.texMix);
+    float3 avg = sgPal(u.hue + s.hueOff + side * 0.3) * 0.06;
+    c = mix(avg, c, smoothstep(45.0, 10.0, z));                 // melt far detail instead of aliasing
+    float zr = 1.0 + 40.0 * exp(-u.sinceBeat * 2.2);            // each kick: a gate of light rushes past
     c += float3(1.0, 0.93, 0.85) * exp(-abs(z - zr) / zr * 18.0) * exp(-u.sinceBeat * 1.2) * 0.8;
-    c *= smoothstep(0.0, 0.012, a);                          // swallow the vanishing line
+    c *= smoothstep(0.0, 0.012, a);
     return c;
+}
+
+static float3 slitGlow(float2 p, constant U &u, constant SceneP &s) {
+    float d = abs(slitSpace(p, s.orient).y);
+    float3 slitCol = sgPal(u.hue + s.hueOff + 0.15) + 0.25;
+    return slitCol * exp(-d * 260.0) * (0.25 + 0.9 * u.level + 0.8 * u.beat)
+         + float3(1.0) * exp(-d * 1400.0) * (0.5 + 0.5 * u.level);
+}
+
+// ================================================================ 2: Cloud Tank (+ Jewels)
+
+static float2 curlField(float2 p, float t) {
+    const float e = 0.01;
+    float2 pp = p * 2.2 + float2(t * 0.03, -t * 0.02);
+    float n1 = fbm(pp + float2(0.0, e), 2), n2 = fbm(pp - float2(0.0, e), 2);
+    float n3 = fbm(pp + float2(e, 0.0), 2), n4 = fbm(pp - float2(e, 0.0), 2);
+    return float2(n1 - n2, -(n3 - n4)) / (2.0 * e);
+}
+
+// Ink fed into the tank: three slowly orbiting nozzles (bass / mids / highs) and a fresh bloom on each kick.
+static float3 inkEmission(float2 p, constant U &u, constant SceneP &s, constant float4 *bursts) {
+    float3 e = float3(0.0);
+    float hue = u.hue + s.hueOff;
+    for (int i = 0; i < 3; i++) {
+        float fi = float(i);
+        float a = u.time * (0.05 + 0.02 * fi) + fi * 2.094 + s.hueOff * 6.28;
+        float2 c = float2(cos(a), sin(a * 1.3)) * float2(0.5, 0.3);
+        float band = i == 0 ? u.bass : (i == 1 ? u.mid : u.high);
+        float d2 = dot(p - c, p - c);
+        e += sgPal(hue + fi * 0.3) * exp(-d2 / (0.0006 + 0.003 * band)) * (0.15 + 2.0 * band);
+    }
+    for (int i = 0; i < 4; i++) {
+        float4 b = bursts[i];                                    // x, y, age, hue
+        if (b.z < 1.5) {
+            float r = 0.03 + b.z * 0.12;
+            float d2 = dot(p - b.xy, p - b.xy);
+            e += sgPal(b.w) * exp(-d2 / (r * r)) * exp(-b.z * 3.0) * 2.0;
+        }
+    }
+    return e;
+}
+
+static float3 stars(float2 p, float t, float high) {
+    float3 c = float3(0.0);
+    for (int l = 0; l < 2; l++) {
+        float sc = l == 0 ? 45.0 : 95.0;
+        float2 g = p * sc + float2(t * 0.25 * float(l + 1), 0.0);
+        float2 id = floor(g), f = fract(g) - 0.5;
+        float h = hash21(id + float(l) * 31.0);
+        float2 off = float2(hash21(id + 7.0), hash21(id + 13.0)) - 0.5;
+        float d = length(f - off * 0.7);
+        float b = step(0.93, h) * (h - 0.93) * 14.0 * (0.6 + 0.4 * sin(t * 3.0 + h * 50.0)) * (1.0 + 1.5 * high);
+        c += float3(0.8, 0.85, 1.0) * b * smoothstep(0.09, 0.0, d) * (l == 0 ? 1.2 : 0.6);
+    }
+    return c;
+}
+
+// Kick flares: a star igniting at each burst, with diffraction spikes.
+static float3 flares(float2 p, constant U &u, constant float4 *bursts) {
+    float3 c = float3(0.0);
+    for (int i = 0; i < 4; i++) {
+        float4 b = bursts[i];
+        if (b.z < 2.0) {
+            float2 d = p - b.xy;
+            float fade = exp(-b.z * 2.5);
+            float core = 0.004 / (dot(d, d) + 0.0004);
+            float spikes = exp(-abs(d.x) * 300.0) * exp(-abs(d.y) * 9.0) + exp(-abs(d.y) * 300.0) * exp(-abs(d.x) * 9.0);
+            c += (sgPal(b.w) + 0.4) * (core * 0.08 + spikes * 0.6) * fade;
+        }
+    }
+    return c;
+}
+
+// Faceted octahedra descending through the tank, intersected analytically (8 planes each).
+static float3 jewels(float2 p, constant U &u, float amt, float hue) {
+    float3 rd = normalize(float3(p, 1.6));
+    float3 col = float3(0.0);
+    for (int i = 0; i < 6; i++) {
+        float fi = float(i);
+        float h1 = hash21(float2(fi, 3.0)), h2 = hash21(float2(fi, 9.0));
+        float3 c = float3((h1 - 0.5) * 3.2, 1.7 - fract(h2 + u.time * (0.010 + 0.008 * h1)) * 3.4, 4.0 + h2 * 3.0);
+        float ang = u.time * (0.15 + 0.25 * h2) + fi;
+        float size = 0.26 + 0.1 * h1;
+        float2 sc = c.xy * 1.6 / c.z;                          // projected centre and radius
+        float sr = size * 1.6 / c.z;
+        float dc = length(p - sc);
+        col += sgPal(hue + fi * 0.17 + 0.2) * exp(-max(dc - sr * 0.6, 0.0) / (sr * 0.5)) * 0.12 * (0.6 + u.high + u.beat);
+        if (dc > sr * 1.15) continue;                          // cheap reject: only nearby pixels do the facet test
+        float3 o = -c, d = rd;
+        float3 L = normalize(float3(0.3, 0.8, -0.5));
+        o.xz = rot2(o.xz, ang); d.xz = rot2(d.xz, ang); L.xz = rot2(L.xz, ang);
+        o.yz = rot2(o.yz, 0.6); d.yz = rot2(d.yz, 0.6); L.yz = rot2(L.yz, 0.6);
+        float tE = -1e9, tE2 = -1e9, tX = 1e9;
+        float3 nE = float3(0.0);
+        bool miss = false;
+        for (int k = 0; k < 8; k++) {
+            float3 n = float3((k & 1) ? 1.0 : -1.0, (k & 2) ? 1.0 : -1.0, (k & 4) ? 1.0 : -1.0);
+            float dn = dot(n, d), on = size - dot(n, o);
+            if (abs(dn) < 1e-5) { if (on < 0.0) miss = true; continue; }
+            float tt = on / dn;
+            if (dn < 0.0) {
+                if (tt > tE) { tE2 = tE; tE = tt; nE = n; } else if (tt > tE2) { tE2 = tt; }
+            } else {
+                tX = min(tX, tt);
+            }
+        }
+        if (!miss && tE < tX && tE > 0.0) {
+            float3 n = normalize(nE);
+            float facet = dot(n, L);
+            float edge = exp(-(tE - tE2) * 60.0);
+            float3 base = sgPal(hue + fi * 0.17 + facet * 0.35);
+            float inner = 0.6 + 0.4 * sin(u.time * 2.0 + fi * 1.7 + facet * 6.0);   // light moving inside
+            col += base * (0.45 + 0.9 * max(facet, 0.0)) * (0.7 + 1.2 * u.high + 0.9 * u.beat) * inner
+                 + float3(1.0) * pow(max(facet, 0.0), 24.0) * 1.5
+                 + (sgPal(hue + 0.5) + 0.5) * edge * 1.4;
+        }
+    }
+    return col * amt;
+}
+
+// ================================================================ 3: Landscapes (false-colour flyover)
+
+static float terrainH(float2 w, int type) {
+    switch (type % 3) {
+        case 1: { float h = fbm(w * 0.8, 4); return mix(floor(h * 6.0) / 6.0, h, 0.15); }  // mesas
+        case 2: { float h = fbm(w, 4); return (1.0 - abs(2.0 * h - 1.0)) * 0.85; }         // ridges
+        default: return fbm(w, 5);                                                          // highlands
+    }
+}
+
+static float terrainBlend(float2 w, constant SceneP &s) {
+    float h = terrainH(w, int(s.texA + 0.5));
+    if (s.texMix > 0.001) h = mix(h, terrainH(w, int(s.texB + 0.5)), s.texMix);
+    return h;
+}
+
+static float3 landscape(float2 p, constant U &u, constant SceneP &s) {
+    float hue = u.hue + s.hueOff;
+    const float horizon = 0.12;
+    float alt = 0.32 + 0.04 * sin(u.time * 0.17) - 0.05 * u.bass;
+    float3 skyLow = sgPal(hue + 0.55) * 0.32, skyHigh = sgPal(hue + 0.75) * 0.03;
+    if (p.y >= horizon) {
+        float y = p.y - horizon;
+        float3 sky = mix(skyLow, skyHigh, smoothstep(0.0, 0.35, y));
+        float sunX = 0.35 * sin(u.time * 0.013 + s.hueOff * 6.0);
+        float sun = exp(-length(float2(p.x - sunX, y - 0.06)) * 14.0) * (0.4 + 0.8 * u.bass);
+        float bands = fbm(float2(p.x * 2.0 + s.travel * 0.02, y * 9.0), 3);
+        sky += sgPal(hue + 0.3) * smoothstep(0.55, 0.8, bands) * 0.15 * smoothstep(0.0, 0.05, y);
+        return sky + sgPal(hue + 0.1) * sun * 0.6 + sgPal(hue + 0.5) * exp(-y * 40.0) * 0.2;
+    }
+    float z = alt / (horizon - p.y);
+    float x = p.x * z;
+    float zz = z + s.travel;
+    float2 w = float2(x, zz) * 0.42;
+    float h = terrainBlend(w, s);
+    const float e = 0.02;
+    float hx = terrainBlend(w + float2(e, 0.0), s) - h;
+    float hz = terrainBlend(w + float2(0.0, e), s) - h;
+    float3 n = normalize(float3(-hx, e * 0.6, -hz));
+    float diff = saturate(dot(n, normalize(float3(-0.5, 0.6, 0.6))));
+    float water = smoothstep(0.405, 0.395, h);
+    float3 land = sgPal(h * 2.2 + hue) * (0.06 + 0.9 * diff * diff);
+    land += sgPal(hue + 0.5) * smoothstep(0.45, 0.5, abs(fract(h * 22.0) - 0.5)) * (0.12 + 0.8 * u.high);
+    float glint = pow(saturate(vnoise(float2(x * 3.0, zz * 0.6))), 8.0);
+    float3 wat = mix(skyLow, sgPal(hue + 0.6) * 0.2, 0.5) * (0.4 + 0.5 * u.level) + glint * (0.2 + 1.0 * u.high);
+    float3 col = mix(land, wat, water);
+    return mix(col, skyLow, 1.0 - exp(-z * 0.03));             // distance haze
+}
+
+// ================================================================ 4: Alignment (prelude)
+
+static float3 alignmentPost(float2 p, float3 trails, constant U &u, constant SceneP &s) {
+    float hue = u.hue + s.hueOff;
+    float3 c = trails * 0.5 + stars(p, u.time * 0.3, u.high) * 0.9;
+    float2 pc = float2(0.0, -1.62 + 0.1 * s.progress);
+    float R = 1.3;
+    float r = length(p - pc);
+    if (r < R) {
+        float2 lp = (p - pc) / R;
+        float zs = sqrt(max(1.0 - dot(lp, lp), 0.0));
+        float bands = sin(lp.y * 38.0 + fbm(float2(lp.x * 3.0 + u.time * 0.01, lp.y * 12.0), 4) * 4.0);
+        float3 base = mix(float3(0.45, 0.26, 0.14), float3(0.92, 0.82, 0.66), smoothstep(-0.6, 0.6, bands));
+        float lit = saturate(dot(normalize(float3(lp, zs)), normalize(float3(0.5, 0.6, 0.4))));
+        c = base * (0.05 + 0.6 * lit) * (0.9 + 0.3 * u.bass);
+    }
+    c += float3(0.6, 0.7, 1.0) * exp(-abs(r - R) * 60.0) * (0.25 + 0.6 * u.bass);
+    for (int i = 0; i < 4; i++) {
+        float fi = float(i);
+        float sx = (hash21(float2(fi, 2.0)) - 0.5) * 1.2;
+        float2 mc = float2(mix(sx, 0.0, smoothstep(0.0, 0.85, s.progress)), -0.18 + fi * 0.17);
+        float mr = 0.012 + 0.008 * hash21(float2(fi, 5.0));
+        float disc = smoothstep(mr, mr * 0.8, length(p - mc));
+        float lit = saturate(0.5 + (p.x - mc.x) / mr * 0.6);
+        c = mix(c, float3(0.85, 0.82, 0.78) * lit, disc);
+    }
+    float open = smoothstep(0.8, 1.0, s.progress);              // as they align, a line of light opens
+    c += (sgPal(hue + 0.15) + 0.3) * exp(-abs(p.x) * 300.0) * open * (0.6 + u.level);
+    return c;
+}
+
+// ================================================================ 5: Feedback (Hydra-inspired patches)
+
+// Cellular (Voronoi) distance: x = nearest, y = second nearest, z = id of the nearest cell.
+static float3 voronoi(float2 p, float t) {
+    float2 i = floor(p), f = fract(p);
+    float d1 = 8.0, d2 = 8.0, id = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float2 g = float2(float(x), float(y));
+            float h = hash21(i + g), h2 = hash21(i + g + 17.0);
+            float2 o = 0.5 + 0.4 * sin(t * 0.5 + 6.2831 * float2(h, h2));
+            float d = length(g + o - f);
+            if (d < d1) { d2 = d1; d1 = d; id = h; } else if (d < d2) { d2 = d; }
+        }
+    }
+    return float3(d1, d2, id);
+}
+
+// The fresh image fed into the loop each frame; the loop itself does most of the work.
+static float3 feedbackSource(int patch, float2 p, constant U &u, constant SceneP &s) {
+    float hue = u.hue + s.hueOff;
+    switch (patch % 4) {
+    case 0: {   // Melt: oscillator stripes folded into a kaleidoscope
+        Kal k = kaleido(p, s.segments, s.rot);
+        float f = 16.0 + 26.0 * u.mid;
+        float ph = u.time * 0.7;
+        float3 o = 0.5 + 0.5 * sin(float3(k.kp.x * f + ph, k.kp.x * f + ph + 2.0 + 3.0 * u.bass, k.kp.x * f + ph + 4.0));
+        return o * smoothstep(0.9, 0.15, length(p)) * (0.35 + 1.2 * u.level);
+    }
+    case 1: {   // Tunnel: a polygon outline that breathes with the bass
+        float N = max(s.segments, 3.0);
+        float a = atan2(p.x, p.y) + s.rot;
+        float r = 6.2831853 / N;
+        float dd = cos(floor(0.5 + a / r) * r - a) * length(p);
+        float R = 0.1 + 0.08 * u.bass + 0.05 * u.beat;
+        return sgPal(hue + u.time * 0.05) * exp(-abs(dd - R) * 110.0) * (0.6 + 1.5 * u.level);
+    }
+    case 2: {   // Chroma Flow: slow noise bands
+        float n = fbm(p * 2.5 + float2(u.time * 0.07, -u.time * 0.05), 4);
+        return sgPal(n * 2.0 + hue) * smoothstep(0.45, 0.7, n) * (0.25 + 1.0 * u.bass);
+    }
+    default: {  // Bloom: Voronoi cell walls
+        float3 v = voronoi(p * (4.0 + 2.0 * u.mid) + float2(0.0, u.time * 0.05), u.time);
+        float wall = smoothstep(0.07, 0.0, v.y - v.x);
+        return sgPal(hue + v.z * 0.4) * (wall * (0.4 + 1.6 * u.high) + exp(-v.x * 6.0) * 0.15 * (0.3 + u.bass));
+    }
+    }
+}
+
+// ================================================================ dispatch
+
+static float3 sceneFeed(constant SceneP &s, float3 fb, float2 p, constant U &u, constant float *spec,
+                        constant float4 *bursts) {
+    float3 e;
+    switch (int(s.id + 0.5)) {
+        case 0: e = smokeEmission(p, u, s, spec); break;
+        case 1: e = corridor(p, u, s, spec); break;
+        case 2: e = inkEmission(p, u, s, bursts); break;
+        case 3: e = landscape(p, u, s); break;
+        case 5: {
+            e = feedbackSource(int(s.texA + 0.5), p, u, s);
+            if (s.texMix > 0.001) e = mix(e, feedbackSource(int(s.texB + 0.5), p, u, s), s.texMix);
+            break;
+        }
+        default: e = float3(0.0); break;
+    }
+    float3 sum = fb * s.keep + e * s.gain;
+    if (s.diffMix > 0.001) sum = mix(sum, abs(e * s.gain * 2.0 - fb * s.keep), s.diffMix);
+    return sum;
+}
+
+static float3 scenePost(constant SceneP &s, float2 p, float3 trails, float3 bloom, constant U &u,
+                        constant float4 *bursts) {
+    float hue = u.hue + s.hueOff;
+    switch (int(s.id + 0.5)) {
+        case 0: return smokeComposite(p, trails + bloom * s.bloomK, u, s);
+        case 1: return applyPlate(trails + bloom * s.bloomK + slitGlow(p, u, s), s, hue) + sgPal(hue + 0.5) * u.flash * 0.1;
+        case 2: {
+            float3 c = trails + bloom * s.bloomK;
+            c += stars(p, u.time, u.high) * (1.0 - smoothstep(0.2, 1.0, luma(trails)));
+            c += flares(p, u, bursts);
+            if (s.jewels > 0.001) c += jewels(p, u, s.jewels, hue);
+            return c;
+        }
+        case 3: return applyPlate(trails + bloom * s.bloomK, s, hue);
+        case 5: return trails + bloom * s.bloomK;
+        default: return alignmentPost(p, trails, u, s);
+    }
 }
 
 // ================================================================ pass 1: feedback buffer
 fragment float4 fscene(VOut in [[stage_in]],
                        constant U &u [[buffer(0)]],
                        constant float *spec [[buffer(1)]],
+                       constant SceneP &A [[buffer(2)]],
+                       constant SceneP &B [[buffer(3)]],
+                       constant float4 *bursts [[buffer(4)]],
                        texture2d<float> prev [[texture(0)]]) {
     constexpr sampler ls(address::clamp_to_zero, filter::linear);
     float aspect = u.resX / u.resY;
     float2 p = screenP(in.uv, u);
     float t = u.time;
-    float m = u.sceneMix;
+    float m = u.mix;
 
-    // previous frame: zoomed outward, twisted, a little turbulent; smoke trails cool toward mauve
-    float2 q = p * u.zoom;
-    float cs = cos(u.fbRot), sn = sin(u.fbRot);
-    q = float2(cs * q.x - sn * q.y, sn * q.x + cs * q.y);
-    float2 turb = float2(vnoise(p * 4.0 + float2(t * 0.3, 0.0)),
-                         vnoise(p * 4.0 + float2(7.3, -t * 0.3))) - 0.5;
-    q += turb * (0.002 + 0.005 * u.high + 0.004 * u.beat) * (1.0 - m);
-    q.y -= 0.0005 * (1.0 - m);                                // heat rises (smoke only)
+    // last frame, warped by a blend of both chapters' settings
+    float zoom = mix(A.zoom, B.zoom, m), fbRot = mix(A.fbRot, B.fbRot, m), turbAmt = mix(A.turb, B.turb, m);
+    float rise = mix(A.rise, B.rise, m), curl = mix(A.curl, B.curl, m), cool = mix(A.cool, B.cool, m);
+    float decay = mix(A.decay, B.decay, m);
+    float mAmt = mix(A.modAmt, B.modAmt, m), mRot = mix(A.modRot, B.modRot, m);
+    float mScale = mix(A.modScale, B.modScale, m), mHue = mix(A.modHue, B.modHue, m);
+    float rama = mix(A.colorama, B.colorama, m);
+    float bins = max(A.posterize, B.posterize), postAmt = mix(A.postAmt, B.postAmt, m);   // fixed bins, fading strength
+    float2 q = rot2(p * zoom, fbRot);
+    if (mAmt + abs(mRot) + mScale + mHue > 0.0) {
+        float3 m0 = prev.sample(ls, in.uv).rgb;                  // last frame modulates its own lookup
+        if (mScale > 0.0) q *= 1.0 / (1.0 + mScale * (luma(m0) - 0.3));
+        if (mRot != 0.0) q = rot2(q, (m0.r - m0.b) * mRot);
+        if (mAmt > 0.0) q += (m0.rg - 0.5) * mAmt;
+        if (mHue > 0.0) q += float2(m0.g - m0.r, m0.b - m0.g) * mHue / u.resY;
+    }
+    if (turbAmt > 0.0) {
+        float2 turb = float2(vnoise(p * 4.0 + float2(t * 0.3, 0.0)), vnoise(p * 4.0 + float2(7.3, -t * 0.3))) - 0.5;
+        q += turb * turbAmt;
+    }
+    if (curl > 0.0) q -= curlField(p, t) * curl;                 // ink swirls along a curl-noise flow
+    q.y -= rise;
     float3 fb = prev.sample(ls, float2(q.x / aspect + 0.5, 0.5 - q.y)).rgb;
-    float fl = dot(fb, float3(0.299, 0.587, 0.114));
-    fb = mix(fb, fl * float3(0.75, 0.55, 0.70), 0.03 * (1.0 - m));
-    fb *= u.decay;
+    fb = mix(fb, luma(fb) * float3(0.75, 0.55, 0.70), cool);
+    if (rama > 0.0) {                                            // compounding hue rotation
+        float3 h = rgb2hsv(max(fb, 0.0));
+        h.x = fract(h.x + rama);
+        fb = hsv2rgb(h);
+    }
+    if (bins > 1.5 && postAmt > 0.001) {
+        float3 pz = pow(floor(pow(saturate(fb), float3(0.6)) * bins + 0.5) / bins, float3(1.0 / 0.6));
+        fb = mix(fb, pz, postAmt);
+    }
+    fb *= decay;
 
     float3 a = fb, b = fb;
-    if (m < 0.999) a = fb + smokeEmission(p, u, spec) * 0.18;
-    if (m > 0.001) b = fb * 0.6 + stargate(p, u, spec) * 0.45;
+    if (m < 0.999) a = sceneFeed(A, fb, p, u, spec, bursts);
+    if (m > 0.001) b = sceneFeed(B, fb, p, u, spec, bursts);
     return float4(min(mix(a, b, m), float3(6.0)), 1.0);
 }
 
 // ================================================================ pass 2: composite + grade
 fragment float4 fpost(VOut in [[stage_in]],
                       constant U &u [[buffer(0)]],
+                      constant SceneP &A [[buffer(2)]],
+                      constant SceneP &B [[buffer(3)]],
+                      constant float4 *bursts [[buffer(4)]],
                       texture2d<float> src [[texture(0)]]) {
     constexpr sampler ls(address::clamp_to_edge, filter::linear);
     float2 uv = in.uv;
     if (u.mirror > 0.5) uv.x = 1.0 - uv.x;
     float2 d = uv - 0.5;
     float2 p = screenP(uv, u);
-    float m = u.sceneMix;
+    float m = u.mix;
 
-    // trails with beat-kicked chromatic aberration + bloom (shared by both scenes)
-    float ca = mix(0.004 + 0.012 * u.beat + 0.004 * u.high, 0.006 + 0.02 * u.beat + 0.006 * u.high, m);
+    float ca = mix(A.ca, B.ca, m);
     float3 trails;
     trails.r = src.sample(ls, uv - d * ca).r;
     trails.g = src.sample(ls, uv).g;
@@ -288,16 +689,8 @@ fragment float4 fpost(VOut in [[stage_in]],
     }
 
     float3 a = float3(0.0), b = float3(0.0);
-    if (m < 0.999) a = smokeComposite(p, trails + bloom * (0.06 + 0.05 * u.beat), u);
-    if (m > 0.001) {
-        // the slit itself: a hot line of light where the two planes meet
-        float s = abs(slitSpace(p, u).y);
-        float3 slitCol = sgPal(u.hue + 0.15) + 0.25;
-        b = trails + bloom * (0.08 + 0.06 * u.beat)
-          + slitCol * exp(-s * 260.0) * (0.25 + 0.9 * u.level + 0.8 * u.beat)
-          + float3(1.0) * exp(-s * 1400.0) * (0.5 + 0.5 * u.level)
-          + sgPal(u.hue + 0.5) * u.flash * 0.15;
-    }
+    if (m < 0.999) a = scenePost(A, p, trails, bloom, u, bursts);
+    if (m > 0.001) b = scenePost(B, p, trails, bloom, u, bursts);
     float3 col = mix(a, b, m);
 
     // grade: ACES-ish tonemap, vignette, grain, gamma, fade-in

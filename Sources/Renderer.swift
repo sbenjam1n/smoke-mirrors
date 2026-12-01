@@ -3,15 +3,27 @@ import Metal
 import MetalKit
 import QuartzCore
 import ImageIO
+import simd
 
-// Must match `struct U` in Shaders.metal (24 floats, no padding).
+// Must match `struct U` in Shaders.metal (16 floats, no padding).
 struct Uniforms {
     var time: Float = 0, dt: Float = 1.0 / 60, resX: Float = 1, resY: Float = 1
     var bass: Float = 0, mid: Float = 0, high: Float = 0, level: Float = 0
-    var beat: Float = 0, sinceBeat: Float = 10, segments: Float = 8, rot: Float = 0
-    var fbRot: Float = 0, zoom: Float = 0.995, decay: Float = 0.955, flash: Float = 0
-    var hue: Float = 0, fade: Float = 0, mirror: Float = 0, present: Float = 0
-    var sceneMix: Float = 0, travel: Float = 0, sgVariant: Float = 0, pad: Float = 0
+    var beat: Float = 0, sinceBeat: Float = 10, flash: Float = 0, hue: Float = 0
+    var fade: Float = 0, mirror: Float = 0, present: Float = 0, mix: Float = 0
+}
+
+// Must match `struct SceneP` in Shaders.metal (36 floats, no padding).
+struct SceneParams {
+    var id: Float = 0, orient: Float = 0, texA: Float = 0, texB: Float = 0
+    var texMix: Float = 0, plateA: Float = 0, plateB: Float = 0, plateMix: Float = 0
+    var travel: Float = 0, speed: Float = 1, jewels: Float = 0, hueOff: Float = 0
+    var zoom: Float = 1, decay: Float = 0.9, fbRot: Float = 0, turb: Float = 0
+    var rise: Float = 0, curl: Float = 0, keep: Float = 1, gain: Float = 0
+    var segments: Float = 8, rot: Float = 0, progress: Float = 0, cool: Float = 0
+    var ca: Float = 0.004, bloomK: Float = 0.06, pad0: Float = 0, pad1: Float = 0
+    var modAmt: Float = 0, modRot: Float = 0, modScale: Float = 0, modHue: Float = 0
+    var colorama: Float = 0, posterize: Float = 0, diffMix: Float = 0, postAmt: Float = 0
 }
 
 // MARK: - GPU context (device + pipelines, shared by all screens)
@@ -57,74 +69,175 @@ final class GPU {
     }
 }
 
-// MARK: - Conductor: audio -> smoothed, musical control signals (one per show)
+// MARK: - Chapters
+
+enum ChapterKind: Int { case smoke = 0, corridor = 1, cosmos = 2, landscape = 3, alignment = 4, feedback = 5 }
+
+/// One stretch of the journey. Its pattern and colour plate evolve slowly while it plays.
+struct Chapter {
+    var kind: ChapterKind
+    var name: String
+    var duration: Double                      // seconds at normal pace (.infinity = until changed)
+    var orient: Float = 0                     // Star Gate: 1 = vertical slit
+    var jewels = false
+    var start: Double = 0
+    var progress: Float = 0
+    var travel = Float.random(in: 0..<400)
+    var hueOff = Float.random(in: 0..<1)
+    var jewelLevel: Float = 0
+    // slow pattern evolution (corridor artwork / terrain type) and colour plates
+    var tex = 0, texNext = 0, texMix: Float = 0, texBlending = false, texTimer: Double = 0
+    var plate = 0, plateNext = 0, plateMix: Float = 0, plateBlending = false, plateTimer: Double = 0
+    // Smoke & Mirrors state (the original behaviour)
+    var segIdx = Int.random(in: 0..<8)
+    var dir: Float = Bool.random() ? 1 : -1
+    var rot: Float = 0
+    var beats = 0
+    var lastSection: Double = 0
+    var params = SceneParams()
+
+    static func smoke(_ d: Double) -> Chapter { Chapter(kind: .smoke, name: "Smoke & Mirrors", duration: d) }
+    static func corridor(vertical: Bool, _ d: Double, firstArt: Int? = nil) -> Chapter {
+        var c = Chapter(kind: .corridor, name: vertical ? "Star Gate · vertical slit" : "Star Gate · horizontal slit", duration: d)
+        c.orient = vertical ? 1 : 0
+        c.tex = firstArt ?? Int.random(in: 0..<6)
+        return c
+    }
+    static func cosmos(jewels: Bool, _ d: Double) -> Chapter {
+        var c = Chapter(kind: .cosmos, name: jewels ? "Jewels" : "Cloud Tank", duration: d)
+        c.jewels = jewels
+        return c
+    }
+    static func landscape(_ d: Double) -> Chapter {
+        var c = Chapter(kind: .landscape, name: "Landscapes", duration: d)
+        c.tex = Int.random(in: 0..<3)
+        return c
+    }
+    static func alignment(_ d: Double) -> Chapter { Chapter(kind: .alignment, name: "Alignment", duration: d) }
+    static func feedback(_ d: Double) -> Chapter {
+        var c = Chapter(kind: .feedback, name: "Feedback", duration: d)
+        c.tex = Int.random(in: 0..<4)
+        return c
+    }
+}
+
+// MARK: - Conductor: audio analysis + the director that paces the journey
 
 final class Conductor {
     let ring = SampleRing()
     lazy var analyzer = Analyzer(ring: ring)
     private(set) var u = Uniforms()
     private(set) var spectrum = [Float](repeating: 0, count: Analyzer.bandCount)
-    private var last: Double = -1
-    private var start: Double = 0
-    private var beatCount = 0
-    private var segIdx = 0
-    private let segOptions: [Float] = [8, 6, 12, 5, 10, 7, 16, 9]
-    private var dir: Float = 1
-    private var lastSection: Double = 0
-    private var lastOnset: Double = -100
-    var sectionBeats = 16                        // beats between mirror-count changes
+    private(set) var bursts = [SIMD4<Float>](repeating: SIMD4(0, 0, 99, 0), count: 4)
+    private(set) var cur = Chapter.smoke(.infinity)
+    private(set) var inc: Chapter?
 
-    // Scenes: 0 = Smoke & Mirrors, 1 = Stargate. "alternate" swaps every `alternateBeats` with a crossfade.
-    var visual = "alternate"                     // alternate | smoke | stargate
-    var alternateBeats = 64
-    var forcedVariant: Int?                      // testing: pin the Stargate variant
-    private var mixTarget: Float = 0
-    private var mixLinear: Float = 0
-    private var beatsInScene = 0
-    private var lastSwitch: Double = 0
-    var sceneName: String { mixTarget > 0.5 ? "Stargate" : "Smoke & Mirrors" }
+    var visual = "journey"                       // journey | smoke | stargate
+    var pace: Double = 1                         // >1 lets every chapter play out longer
+    var sectionBeats = 16                        // Smoke & Mirrors: beats between mirror-count changes
+    var forced: Chapter?                         // testing: hold one chapter
+    var onChapterChange: ((String) -> Void)?
+
+    private let segOptions: [Float] = [8, 6, 12, 5, 10, 7, 16, 9]
+    private var last: Double = -1, start: Double = 0, lastOnset: Double = -100
+    private var transStart: Double = 0, transDur: Double = 10
+    private var plan: [Chapter] = []
+    private var planIdx = 0
+    private var burstIdx = 0
+
+    var chapterName: String { cur.name }
+
+    /// The order follows the film's: the alignment, the Star Gate, astronomical phenomena made in a
+    /// cloud tank, more Star Gate, the jewels, colour-filtered landscapes. Then the original smoke
+    /// (an iris of sorts) before the gate opens again.
+    private func makePlan(first: Bool) -> [Chapter] {
+        switch visual {
+        case "smoke":
+            return [.smoke(.infinity)]
+        case "stargate":
+            return [.corridor(vertical: true, 150, firstArt: 0), .corridor(vertical: false, 150)]
+        default:
+            var list: [Chapter] = first ? [.alignment(40)] : []
+            list += [.corridor(vertical: true, 150, firstArt: first ? 0 : nil),
+                     .cosmos(jewels: false, 100),
+                     .corridor(vertical: false, 140),
+                     .cosmos(jewels: true, 100),
+                     .feedback(120),
+                     .landscape(160),
+                     .smoke(120)]
+            return list
+        }
+    }
+
+    private func nextChapter() -> Chapter {
+        planIdx += 1
+        if planIdx >= plan.count { plan = makePlan(first: false); planIdx = 0 }
+        return plan[planIdx]
+    }
+
+    private func announce(_ name: String) {
+        NSLog("SmokeMirrors: chapter %@", name)
+        onChapterChange?(name)
+    }
 
     func reset(now: Double) {
-        start = now; last = -1; beatCount = 0; lastSection = now; lastOnset = -100
+        start = now; last = -1; lastOnset = -100
         u = Uniforms()
-        switch visual {
-        case "smoke": mixTarget = 0
-        case "stargate": mixTarget = 1
-        default: mixTarget = Bool.random() ? 1 : 0
-        }
-        mixLinear = mixTarget
-        beatsInScene = 0; lastSwitch = now
-        u.sgVariant = Float(forcedVariant ?? Int.random(in: 0..<4))
-        u.travel = Float.random(in: 0..<100)
-        segIdx = Int.random(in: 0..<segOptions.count)
-        u.segments = segOptions[segIdx]
         u.hue = Float.random(in: 0..<1)
-        dir = Bool.random() ? 1 : -1
         for i in spectrum.indices { spectrum[i] = 0 }
+        for i in bursts.indices { bursts[i] = SIMD4(0, 0, 99, 0) }
         analyzer.reset()
+        if visual == "alternate" { visual = "journey" }
+        if let f = forced {
+            cur = f
+        } else {
+            plan = makePlan(first: true)
+            planIdx = 0
+            cur = plan[0]
+        }
+        cur.start = now; cur.texTimer = now; cur.plateTimer = now; cur.lastSection = now
+        inc = nil
+        announce(cur.name)
     }
 
-    /// Trip Mode controls.
-    func skip() { nextSection(last >= 0 ? last : 0) }
+    private func beginTransition(_ now: Double, to next: Chapter) {
+        guard inc == nil else { return }
+        var c = next
+        c.start = now; c.texTimer = now; c.plateTimer = now; c.lastSection = now
+        inc = c
+        transStart = now
+        transDur = 10 * max(1, pace)
+        announce(c.name)
+    }
+
+    // MARK: Trip Mode controls
+
+    private var nowish: Double { max(last, start) }
+    func skip() {
+        if visual == "smoke" { nextSection(&cur, nowish) } else { beginTransition(nowish, to: nextChapter()) }
+    }
+    func toggleScene() {
+        if cur.kind == .smoke { if visual != "smoke" { beginTransition(nowish, to: nextChapter()) } }
+        else { beginTransition(nowish, to: .smoke(120)) }
+    }
+    func nextPattern() {
+        switch cur.kind {
+        case .smoke: nextSection(&cur, nowish)
+        case .cosmos: cur.jewels.toggle(); if !cur.jewels { cur.jewelLevel = 0 }
+        case .corridor, .landscape, .feedback: cur.texTimer = -1e9; cur.plateTimer = -1e9
+        case .alignment: break
+        }
+    }
     func shiftHue() { u.hue = (u.hue + 0.33).truncatingRemainder(dividingBy: 1); u.flash = 0.6 }
-    func toggleScene() { switchScene(last >= 0 ? last : 0) }
 
-    private func switchScene(_ now: Double) {
-        mixTarget = 1 - mixTarget
-        beatsInScene = 0
-        lastSwitch = now
-    }
-
-    private func nextSection(_ now: Double) {
-        segIdx = (segIdx + 1) % segOptions.count
-        u.segments = segOptions[segIdx]
-        var v = Float(Int.random(in: 0..<4))          // Stargate: new slit orientation / texture
-        while v == u.sgVariant { v = Float(Int.random(in: 0..<4)) }
-        if u.sceneMix > 0.5 && forcedVariant == nil { u.sgVariant = v }
-        dir = -dir
+    private func nextSection(_ c: inout Chapter, _ now: Double) {
+        c.segIdx = (c.segIdx + 1) % segOptions.count
+        c.dir = -c.dir
         u.flash = 1
-        lastSection = now
+        c.lastSection = now
     }
+
+    // MARK: per frame
 
     /// Idempotent within a frame, so several screens can call it.
     func update(now: Double) {
@@ -145,38 +258,195 @@ final class Conductor {
         for i in spectrum.indices { spectrum[i] = follow(spectrum[i], bands[i], 35, 7) }
 
         if f.onset {
-            u.beat = 1; u.sinceBeat = 0; beatCount += 1; lastOnset = now
-            if beatCount % max(4, sectionBeats) == 0 { nextSection(now) }
-            beatsInScene += 1
-            if visual == "alternate" && beatsInScene >= max(8, alternateBeats) { switchScene(now) }
+            u.beat = 1; u.sinceBeat = 0; lastOnset = now
+            onBeat(&cur, now)
+            if inc != nil { onBeat(&inc!, now) }
+            if cur.kind == .cosmos || inc?.kind == .cosmos {         // a fresh bloom of ink
+                bursts[burstIdx] = SIMD4(Float.random(in: -0.65...0.65), Float.random(in: -0.38...0.38), 0,
+                                         u.hue + Float.random(in: 0..<1))
+                burstIdx = (burstIdx + 1) % bursts.count
+            }
         }
-        if visual == "alternate" && now - lastOnset > 6 && now - lastSwitch > 90 { switchScene(now) }
-        // crossfade between scenes over ~4 s
-        let step = fdt / 4
-        mixLinear = mixTarget > mixLinear ? min(mixTarget, mixLinear + step) : max(mixTarget, mixLinear - step)
-        u.sceneMix = mixLinear * mixLinear * (3 - 2 * mixLinear)
-        let m = u.sceneMix
+        for i in bursts.indices { bursts[i].z += fdt }
         u.beat *= exp(-fdt * 4.5)
         u.sinceBeat += fdt
         u.flash *= exp(-fdt * 2.5)
-        if now - lastOnset > 6 && now - lastSection > 22 { nextSection(now) }
 
-        let k60 = fdt * 60
-        u.rot += fdt * (0.05 + 0.4 * u.mid + 0.3 * u.beat) * dir
-        // feedback: smoke swirls gently; the stargate streaks hard outward (rushing toward you)
-        u.fbRot = (1 - m) * dir * (0.0012 + 0.006 * u.mid + 0.012 * u.beat) * k60
-        let zoomA = 0.995 - 0.010 * u.bass - 0.022 * u.beat
-        let zoomB = 0.985 - 0.015 * u.bass - 0.03 * u.beat
-        u.zoom = pow(zoomA + (zoomB - zoomA) * m, k60)
-        let decayA = 0.94 + 0.03 * (1 - u.present), decayB: Float = 0.84
-        u.decay = pow(decayA + (decayB - decayA) * m, k60)
-        // corridor speed: a slow drift in silence, a rush with the bass, a lunge on every kick
-        u.travel += fdt * (0.8 + 3.2 * u.bass + 6.0 * u.beat)
-        if u.travel > 10000 { u.travel -= 10000 }
+        // director: let each chapter play out, then land the change on a kick (or just go in silence)
+        if forced == nil && inc == nil && cur.duration.isFinite {
+            let elapsed = now - cur.start, due = cur.duration * pace
+            if elapsed >= due && (f.onset || now - lastOnset > 3 || elapsed >= due + 4) {
+                beginTransition(now, to: nextChapter())
+            }
+        }
+        if let incoming = inc {
+            let tp = min(1, (now - transStart) / transDur)
+            if tp >= 1 { cur = incoming; inc = nil; u.mix = 0 } else { u.mix = Float(tp * tp * (3 - 2 * tp)) }
+        } else {
+            u.mix = 0
+        }
+
+        advance(&cur, now, fdt)
+        if inc != nil { advance(&inc!, now, fdt) }
+
         u.hue = (u.hue + fdt * (0.01 + 0.03 * u.mid)).truncatingRemainder(dividingBy: 1)
         u.time = Float(now - start)
         u.dt = fdt
         u.fade = min(1, Float((now - start) / 2.0))
+    }
+
+    var paramsA: SceneParams { cur.params }
+    var paramsB: SceneParams { inc?.params ?? cur.params }
+
+    private func onBeat(_ c: inout Chapter, _ now: Double) {
+        c.beats += 1
+        switch c.kind {
+        case .smoke: if c.beats % max(4, sectionBeats) == 0 { nextSection(&c, now) }
+        case .feedback: if c.beats % 16 == 0 { c.segIdx = (c.segIdx + 1) % segOptions.count; c.dir = -c.dir }
+        default: break
+        }
+    }
+
+    /// Feedback-loop settings for each Feedback patch (blended while patches crossfade).
+    private func feedbackPatch(_ patch: Int, _ c: Chapter, _ k60: Float) -> SceneParams {
+        var p = SceneParams()
+        p.keep = 1
+        p.bloomK = 0.08
+        p.ca = 0.003 + 0.01 * u.beat
+        switch patch % 4 {
+        case 0:     // Melt: stripes displaced by their own colour, slowly growing
+            p.zoom = pow(0.997, k60); p.fbRot = c.dir * 0.002 * k60
+            p.decay = 1; p.keep = 0.93; p.gain = 0.07          // blend, not add: can't run away
+            p.modAmt = (0.010 + 0.012 * u.bass) * k60
+            p.colorama = 0.003 * k60
+        case 1:     // Tunnel: scale + rotate + diff recursion
+            p.zoom = pow(0.975 - 0.02 * u.bass - 0.02 * u.beat, k60)
+            p.fbRot = c.dir * (0.008 + 0.03 * u.mid) * k60
+            p.decay = pow(0.96, k60); p.gain = 0.9
+            p.diffMix = 0.65
+            p.colorama = 0.008 * k60
+        case 2:     // Chroma Flow: colour edges push themselves along
+            p.zoom = 1; p.decay = 1; p.keep = 0.95; p.gain = 0.05
+            p.modHue = (5.0 + 12.0 * u.bass) * k60
+            p.modAmt = 0.003 * k60
+            p.colorama = 0.002 * k60
+        default:    // Bloom: brightness-driven zoom and swirl, posterised
+            p.zoom = pow(0.995, k60); p.decay = 1; p.keep = 0.85; p.gain = 0.15
+            p.modScale = 0.25 * k60; p.modRot = (0.4 + 0.6 * u.mid) * k60
+            p.posterize = 6; p.postAmt = 1
+        }
+        return p
+    }
+
+    /// Slow evolution inside a chapter: blend to a new pattern / colour plate every so often.
+    private func evolve(_ c: inout Chapter, _ now: Double, _ fdt: Float, texCount: Int, texPeriod: Double,
+                        plates: [Int], platePeriod: Double) {
+        if c.texBlending {
+            c.texMix = min(1, c.texMix + fdt / 7)
+            if c.texMix >= 1 { c.tex = c.texNext; c.texMix = 0; c.texBlending = false; c.texTimer = now }
+        } else if now - c.texTimer > texPeriod * pace {
+            c.texNext = (c.tex + 1 + Int.random(in: 0..<(texCount - 1))) % texCount
+            c.texBlending = true
+        }
+        if c.plateBlending {
+            c.plateMix = min(1, c.plateMix + fdt / 5)
+            if c.plateMix >= 1 { c.plate = c.plateNext; c.plateMix = 0; c.plateBlending = false; c.plateTimer = now }
+        } else if now - c.plateTimer > platePeriod * pace {
+            var n = plates.randomElement()!
+            while n == c.plate && Set(plates).count > 1 { n = plates.randomElement()! }
+            c.plateNext = n
+            c.plateBlending = true
+        }
+    }
+
+    private func advance(_ c: inout Chapter, _ now: Double, _ fdt: Float) {
+        let k60 = fdt * 60
+        let elapsed = now - c.start
+        c.progress = c.duration.isFinite ? Float(min(1, elapsed / (c.duration * pace))) : 0.5
+        var p = SceneParams()
+        p.id = Float(c.kind.rawValue)
+        p.hueOff = c.hueOff
+        p.progress = c.progress
+        switch c.kind {
+        case .smoke:                                     // exactly the original behaviour
+            if now - lastOnset > 6 && now - c.lastSection > 22 { nextSection(&c, now) }
+            c.rot += fdt * (0.05 + 0.4 * u.mid + 0.3 * u.beat) * c.dir
+            p.hueOff = 0
+            p.segments = segOptions[c.segIdx]
+            p.rot = c.rot
+            p.fbRot = c.dir * (0.0012 + 0.006 * u.mid + 0.012 * u.beat) * k60
+            p.zoom = pow(0.995 - 0.010 * u.bass - 0.022 * u.beat, k60)
+            p.decay = pow(0.94 + 0.03 * (1 - u.present), k60)
+            p.turb = 0.002 + 0.005 * u.high + 0.004 * u.beat
+            p.rise = 0.0005
+            p.cool = 0.03
+            p.keep = 1; p.gain = 0.18
+            p.ca = 0.004 + 0.012 * u.beat + 0.004 * u.high
+            p.bloomK = 0.06 + 0.05 * u.beat
+        case .corridor:
+            evolve(&c, now, fdt, texCount: 6, texPeriod: 32, plates: [0, 0, 1, 2, 4], platePeriod: 48)
+            let accel = 0.7 + 0.6 * c.progress               // each pass through the gate speeds up
+            c.travel += fdt * (0.8 + 3.2 * u.bass + 6.0 * u.beat) * accel
+            p.orient = c.orient
+            p.travel = c.travel
+            p.zoom = pow(0.985 - 0.015 * u.bass - 0.03 * u.beat, k60)
+            p.decay = pow(0.84, k60)
+            p.keep = 0.6; p.gain = 0.45
+            p.ca = 0.006 + 0.02 * u.beat + 0.006 * u.high
+            p.bloomK = 0.08 + 0.06 * u.beat
+        case .cosmos:
+            if c.jewels { c.jewelLevel = min(1, c.jewelLevel + fdt / 12) }
+            p.jewels = c.jewelLevel
+            p.zoom = pow(0.9995 - 0.002 * u.beat, k60)
+            p.decay = pow(0.988, k60)
+            p.curl = (0.0012 + 0.002 * u.bass) * k60
+            p.rise = 0.00025 * k60
+            p.modAmt = 0.0015 * k60                  // ink nudged by its own colour
+            p.colorama = 0.0006 * k60                // slowly drifting hues
+            p.keep = 1; p.gain = 0.05
+            p.ca = 0.003 + 0.008 * u.beat
+            p.bloomK = 0.12
+        case .landscape:
+            evolve(&c, now, fdt, texCount: 3, texPeriod: 45, plates: [0, 1, 2, 3, 4], platePeriod: 24)
+            c.travel += fdt * (1.2 + 2.5 * u.bass + 3.0 * u.beat)
+            p.travel = c.travel
+            p.zoom = pow(0.993, k60)
+            p.decay = pow(0.75, k60)
+            p.keep = 0.25; p.gain = 0.85
+            p.ca = 0.003 + 0.01 * u.beat
+            p.bloomK = 0.05
+        case .feedback:
+            evolve(&c, now, fdt, texCount: 4, texPeriod: 30, plates: [0], platePeriod: 1e9)
+            c.rot += fdt * (0.05 + 0.3 * u.mid) * c.dir
+            let a = feedbackPatch(c.tex, c, k60)
+            var q = a
+            if c.texBlending {
+                let b = feedbackPatch(c.texNext, c, k60)
+                let t = c.texMix * c.texMix * (3 - 2 * c.texMix)
+                func l(_ x: Float, _ y: Float) -> Float { x + (y - x) * t }
+                q.zoom = l(a.zoom, b.zoom); q.fbRot = l(a.fbRot, b.fbRot); q.decay = l(a.decay, b.decay)
+                q.gain = l(a.gain, b.gain); q.modAmt = l(a.modAmt, b.modAmt); q.modRot = l(a.modRot, b.modRot)
+                q.modScale = l(a.modScale, b.modScale); q.modHue = l(a.modHue, b.modHue)
+                q.colorama = l(a.colorama, b.colorama); q.diffMix = l(a.diffMix, b.diffMix)
+                q.posterize = max(a.posterize, b.posterize); q.postAmt = l(a.postAmt, b.postAmt)
+            }
+            p.zoom = q.zoom; p.fbRot = q.fbRot; p.decay = q.decay; p.keep = q.keep; p.gain = q.gain
+            p.modAmt = q.modAmt; p.modRot = q.modRot; p.modScale = q.modScale; p.modHue = q.modHue
+            p.colorama = q.colorama; p.posterize = q.posterize; p.postAmt = q.postAmt; p.diffMix = q.diffMix
+            p.ca = q.ca; p.bloomK = q.bloomK
+            p.segments = [6, 8, 5, 7, 3, 4][c.segIdx % 6]
+            p.rot = c.rot
+        case .alignment:
+            p.zoom = 1
+            p.decay = pow(0.9, k60)
+            p.keep = 0.5; p.gain = 0
+            p.ca = 0.002
+            p.bloomK = 0.1
+        }
+        func ease(_ x: Float) -> Float { x * x * (3 - 2 * x) }
+        p.texA = Float(c.tex); p.texB = Float(c.texNext); p.texMix = c.texBlending ? ease(c.texMix) : 0
+        p.plateA = Float(c.plate); p.plateB = Float(c.plateNext); p.plateMix = c.plateBlending ? ease(c.plateMix) : 0
+        c.params = p
     }
 }
 
@@ -217,30 +487,27 @@ final class Renderer: NSObject, MTKViewDelegate {
         var u = conductor.u
         u.resX = Float(target.width); u.resY = Float(target.height); u.mirror = mirror ? 1 : 0
         var spec = conductor.spectrum
+        var pA = conductor.paramsA, pB = conductor.paramsB
+        var bursts = conductor.bursts
 
-        let rp1 = MTLRenderPassDescriptor()
-        rp1.colorAttachments[0].texture = b
-        rp1.colorAttachments[0].loadAction = .dontCare
-        rp1.colorAttachments[0].storeAction = .store
-        if let e = cmd.makeRenderCommandEncoder(descriptor: rp1) {
-            e.setRenderPipelineState(gpu.scenePSO)
+        func pass(_ target: MTLTexture, _ pso: MTLRenderPipelineState, _ input: MTLTexture, withSpectrum: Bool) {
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = target
+            rp.colorAttachments[0].loadAction = .dontCare
+            rp.colorAttachments[0].storeAction = .store
+            guard let e = cmd.makeRenderCommandEncoder(descriptor: rp) else { return }
+            e.setRenderPipelineState(pso)
             e.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
-            e.setFragmentBytes(&spec, length: spec.count * MemoryLayout<Float>.stride, index: 1)
-            e.setFragmentTexture(a, index: 0)
+            if withSpectrum { e.setFragmentBytes(&spec, length: spec.count * MemoryLayout<Float>.stride, index: 1) }
+            e.setFragmentBytes(&pA, length: MemoryLayout<SceneParams>.stride, index: 2)
+            e.setFragmentBytes(&pB, length: MemoryLayout<SceneParams>.stride, index: 3)
+            e.setFragmentBytes(&bursts, length: bursts.count * MemoryLayout<SIMD4<Float>>.stride, index: 4)
+            e.setFragmentTexture(input, index: 0)
             e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             e.endEncoding()
         }
-        let rp2 = MTLRenderPassDescriptor()
-        rp2.colorAttachments[0].texture = target
-        rp2.colorAttachments[0].loadAction = .dontCare
-        rp2.colorAttachments[0].storeAction = .store
-        if let e = cmd.makeRenderCommandEncoder(descriptor: rp2) {
-            e.setRenderPipelineState(gpu.postPSO)
-            e.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
-            e.setFragmentTexture(b, index: 0)
-            e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            e.endEncoding()
-        }
+        pass(b, gpu.scenePSO, a, withSpectrum: true)
+        pass(target, gpu.postPSO, b, withSpectrum: false)
         swap(&texA, &texB)
     }
 
@@ -257,37 +524,56 @@ final class Renderer: NSObject, MTKViewDelegate {
 }
 
 // MARK: - Offscreen snapshot / benchmark (no window, no permissions)
+//
+//   --snapshot DIR [--silent] [--size WxH] [--discrete]
+//   -visual journey|smoke|stargate  -pace P  -seconds S  -shots N
+//   -chapter 0..4 (hold one: smoke, corridor, cosmos, landscape, alignment)  -orient 0|1  -jewels 1  -tex N  -plate N
 
 func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, silent: Bool = false) -> Int32 {
     do {
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let gpu = try GPU(preferDiscrete: preferDiscrete)
         print("device: \(gpu.device.name)  size: \(width)x\(height)")
+        let d = UserDefaults.standard
         let conductor = Conductor()
-        // honour -visual / -alternateBeats from the command line (UserDefaults argument domain)
-        conductor.visual = UserDefaults.standard.string(forKey: "visual") ?? "alternate"
-        let alt = UserDefaults.standard.integer(forKey: "alternateBeats")
-        if alt > 0 { conductor.alternateBeats = alt }
-        if UserDefaults.standard.object(forKey: "sgVariant") != nil {
-            conductor.forcedVariant = UserDefaults.standard.integer(forKey: "sgVariant")
+        conductor.visual = d.string(forKey: "visual") ?? "journey"
+        if d.object(forKey: "pace") != nil { conductor.pace = d.double(forKey: "pace") }
+        if d.object(forKey: "chapter") != nil, let kind = ChapterKind(rawValue: d.integer(forKey: "chapter")) {
+            var c: Chapter
+            switch kind {
+            case .smoke: c = .smoke(.infinity)
+            case .corridor: c = .corridor(vertical: d.integer(forKey: "orient") == 1, .infinity)
+            case .cosmos: c = .cosmos(jewels: d.bool(forKey: "jewels"), .infinity)
+            case .landscape: c = .landscape(.infinity)
+            case .alignment: c = .alignment(16)
+            case .feedback: c = .feedback(.infinity)
+            }
+            if d.object(forKey: "tex") != nil { c.tex = d.integer(forKey: "tex") }
+            if d.object(forKey: "plate") != nil { c.plate = d.integer(forKey: "plate") }
+            if c.jewels { c.jewelLevel = 1 }
+            conductor.forced = c
         }
+        let seconds = d.integer(forKey: "seconds") > 0 ? d.integer(forKey: "seconds") : 16
+        let shotCount = d.integer(forKey: "shots") > 0 ? d.integer(forKey: "shots") : 6
         conductor.reset(now: 0)
         let renderer = Renderer(gpu: gpu, conductor: conductor, mirror: false)
         let synth = DemoSynth()
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
-        d.usage = [.renderTarget]
-        d.storageMode = .managed
-        let target = gpu.device.makeTexture(descriptor: d)!
-        let fps = 60.0
-        let shots: Set<Int> = [150, 330, 520, 700, 905]
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        td.usage = [.renderTarget]
+        td.storageMode = .managed
+        let target = gpu.device.makeTexture(descriptor: td)!
+        let total = seconds * 60
+        let firstShot = min(120, total - 1)
+        var shots = Set<Int>()
+        for k in 0..<shotCount { shots.insert(firstShot + (total - 1 - firstShot) * k / max(1, shotCount - 1)) }
         var gpuMs: [Double] = []
         let lock = NSLock()
-        for i in 0..<930 {
+        for i in 0..<total {
             if !silent {
                 let s = synth.render(800)
                 s.withUnsafeBufferPointer { conductor.ring.push($0.baseAddress!, count: s.count, sampleRate: synth.sr) }
             }
-            conductor.update(now: Double(i) / fps)
+            conductor.update(now: Double(i) / 60)
             let cmd = gpu.queue.makeCommandBuffer()!
             renderer.encode(cmd, target: target)
             if shots.contains(i) {
@@ -295,22 +581,19 @@ func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, sil
                 blit.synchronize(resource: target)
                 blit.endEncoding()
             }
-            cmd.addCompletedHandler { c in
-                lock.lock(); gpuMs.append((c.gpuEndTime - c.gpuStartTime) * 1000); lock.unlock()
-            }
+            cmd.addCompletedHandler { c in lock.lock(); gpuMs.append((c.gpuEndTime - c.gpuStartTime) * 1000); lock.unlock() }
             cmd.commit()
             cmd.waitUntilCompleted()
             if shots.contains(i) {
-                let path = "\(dir)/frame_\(String(format: "%04d", i)).png"
+                let path = "\(dir)/frame_\(String(format: "%05d", i)).png"
                 savePNG(target, path: path)
-                let u = conductor.u
-                print(String(format: "%@  t=%.1fs bass=%.2f mid=%.2f high=%.2f beat=%.2f segs=%.0f",
-                             path, Double(i) / fps, u.bass, u.mid, u.high, u.beat, u.segments))
+                print(String(format: "%@  t=%.1fs  %@%@", path, Double(i) / 60, conductor.chapterName as NSString,
+                             conductor.inc.map { " -> \($0.name) (\(Int(conductor.u.mix * 100))%)" } ?? ""))
             }
         }
         let steady = gpuMs.dropFirst(30).sorted()
         let med = steady[steady.count / 2], p95 = steady[Int(Double(steady.count) * 0.95)]
-        print(String(format: "GPU ms/frame: median %.2f  p95 %.2f  (%.0f fps headroom at median)", med, p95, 1000 / med))
+        print(String(format: "GPU ms/frame: median %.2f  p95 %.2f  max %.2f", med, p95, steady.last ?? 0))
         return 0
     } catch {
         print("snapshot failed: \(error)")

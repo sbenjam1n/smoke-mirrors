@@ -20,8 +20,8 @@ enum Config {
             "mirrorSecondaryScreens": true,
             "respectVideoPlayback": true,     // don't start while something holds display-sleep off
             "sceneBeats": 16,                 // beats between mirror-count changes
-            "visual": "alternate",            // alternate | smoke | stargate
-            "alternateBeats": 64,             // beats per scene when alternating
+            "visual": "journey",              // journey | smoke | stargate
+            "pace": 1.0,                      // chapter lengths: 1.5 unhurried, 1 normal, 0.6 brisk
         ])
     }
     static var idleSeconds: Double { d.double(forKey: "idleMinutes") * 60 }
@@ -32,8 +32,11 @@ enum Config {
     static var mirrorSecondary: Bool { d.bool(forKey: "mirrorSecondaryScreens") }
     static var respectVideo: Bool { d.bool(forKey: "respectVideoPlayback") }
     static var sceneBeats: Int { max(4, d.integer(forKey: "sceneBeats")) }
-    static var visual: String { d.string(forKey: "visual") ?? "alternate" }
-    static var alternateBeats: Int { max(8, d.integer(forKey: "alternateBeats")) }
+    static var visual: String {
+        let v = d.string(forKey: "visual") ?? "journey"
+        return v == "alternate" ? "journey" : v
+    }
+    static var pace: Double { min(max(d.double(forKey: "pace"), 0.3), 3.0) }
 }
 
 // MARK: - System helpers
@@ -101,7 +104,8 @@ final class Saver {
         session += 1
         conductor.sectionBeats = Config.sceneBeats
         conductor.visual = Config.visual
-        conductor.alternateBeats = Config.alternateBeats
+        conductor.pace = Config.pace
+        conductor.onChapterChange = { [weak self] name in self?.flashHUD(name) }
         shownAt = CACurrentMediaTime()
         lastMusic = shownAt
         prevApp = NSWorkspace.shared.frontmostApplication
@@ -147,7 +151,7 @@ final class Saver {
         startAudio()
         if trip {
             setKeepAwake(true)
-            flashHUD("Trip Mode:  Tab switch scene   → or Space next pattern   ↑ shift colour   Esc or click to exit")
+            flashHUD("Trip Mode:  → next chapter   ↓ evolve pattern   Tab smoke   ↑ shift colour   Esc or click to exit")
         }
     }
 
@@ -285,6 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     case 53, 12: self.stop()                                  // Esc, Q
                     case 124, 49: self.saver.conductor.skip()                 // →, Space
                     case 126: self.saver.conductor.shiftHue()                 // ↑
+                    case 125: self.saver.conductor.nextPattern()              // ↓
                     case 48, 1: self.saver.conductor.toggleScene()            // Tab, S
                     default: break
                     }
@@ -431,18 +436,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(srcItem)
 
         let visMenu = NSMenu()
-        for (key, title) in [("alternate", "Alternate (Smoke ↔ Stargate)"), ("smoke", "Smoke & Mirrors"), ("stargate", "Stargate")] {
+        for (key, title) in [("journey", "Journey (2001)"), ("smoke", "Smoke & Mirrors"), ("stargate", "Star Gate Only")] {
             _ = add(visMenu, title, #selector(setVisual(_:)), rep: key, on: Config.visual == key)
         }
         let visItem = NSMenuItem(title: "Visual", action: nil, keyEquivalent: "")
         visItem.submenu = visMenu
         menu.addItem(visItem)
 
+        let paceMenu = NSMenu()
+        for (val, title) in [(1.5, "Unhurried"), (1.0, "Normal"), (0.6, "Brisk")] {
+            _ = add(paceMenu, title, #selector(setPace(_:)), rep: val, on: abs(Config.pace - val) < 0.01)
+        }
+        let paceItem = NSMenuItem(title: "Pacing", action: nil, keyEquivalent: "")
+        paceItem.submenu = paceMenu
+        menu.addItem(paceItem)
+
         let lenMenu = NSMenu()
         for (beats, title) in [(8, "Short (8 beats)"), (16, "Medium (16 beats)"), (32, "Long (32 beats)")] {
             _ = add(lenMenu, title, #selector(setSceneBeats(_:)), rep: beats, on: Config.sceneBeats == beats)
         }
-        let lenItem = NSMenuItem(title: "Mirror Change Every", action: nil, keyEquivalent: "")
+        let lenItem = NSMenuItem(title: "Smoke: Mirror Change Every", action: nil, keyEquivalent: "")
         lenItem.submenu = lenMenu
         menu.addItem(lenItem)
 
@@ -471,7 +484,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func startTrip() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.start(trip: true) }
     }
-    @objc func setVisual(_ s: NSMenuItem) { Config.d.set(s.representedObject as? String ?? "alternate", forKey: "visual") }
+    @objc func setVisual(_ s: NSMenuItem) { Config.d.set(s.representedObject as? String ?? "journey", forKey: "visual") }
+    @objc func setPace(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Double ?? 1.0, forKey: "pace") }
     @objc func setSceneBeats(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Int ?? 16, forKey: "sceneBeats") }
     @objc func setIdle(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Double ?? 10, forKey: "idleMinutes") }
     @objc func setSource(_ s: NSMenuItem) {
