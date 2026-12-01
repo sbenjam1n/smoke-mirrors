@@ -19,6 +19,7 @@ enum Config {
             "preferDiscreteGPU": false,
             "mirrorSecondaryScreens": true,
             "respectVideoPlayback": true,     // don't start while something holds display-sleep off
+            "sceneBeats": 32,                 // beats per automaton before morphing to the next
         ])
     }
     static var idleSeconds: Double { d.double(forKey: "idleMinutes") * 60 }
@@ -28,6 +29,7 @@ enum Config {
     static var maxFPS: Int { max(15, d.integer(forKey: "maxFPS")) }
     static var mirrorSecondary: Bool { d.bool(forKey: "mirrorSecondaryScreens") }
     static var respectVideo: Bool { d.bool(forKey: "respectVideoPlayback") }
+    static var sceneBeats: Int { max(4, d.integer(forKey: "sceneBeats")) }
 }
 
 // MARK: - System helpers
@@ -66,7 +68,10 @@ final class SaverWindow: NSWindow {
 
 final class Saver {
     private(set) var gpu: GPU?
-    private let conductor = Conductor()
+    let conductor = Conductor()
+    private var world: World?
+    private(set) var trip = false
+    private var hud: NSTextField?
     private var windows: [NSWindow] = []
     private var renderers: [Renderer] = []
     private var source: AudioSource?
@@ -85,15 +90,21 @@ final class Saver {
         catch { NSLog("SmokeMirrors: GPU/shader setup failed: \(error)") }
     }
 
-    func show() {
+    func show(trip: Bool = false) {
         guard !isShowing else { return }
         prepareGPU()
         guard let gpu else { return }
+        self.trip = trip
         session += 1
+        conductor.sceneBeats = Config.sceneBeats
+        conductor.onSceneChange = { [weak self] name in self?.flashHUD(name) }
         shownAt = CACurrentMediaTime()
         lastMusic = shownAt
         prevApp = NSWorkspace.shared.frontmostApplication
-        conductor.reset(now: shownAt)
+        let main = NSScreen.main ?? NSScreen.screens[0]
+        conductor.reset(now: shownAt, aspect: Float(main.frame.width / main.frame.height))
+        let world = World(gpu: gpu)
+        self.world = world
 
         for (i, screen) in NSScreen.screens.enumerated() {
             let w = SaverWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -112,9 +123,19 @@ final class Saver {
             let s = screen.backingScaleFactor * Config.renderScale
             view.drawableSize = CGSize(width: (screen.frame.width * s).rounded(), height: (screen.frame.height * s).rounded())
             view.preferredFramesPerSecond = Config.maxFPS
-            let r = Renderer(gpu: gpu, conductor: conductor, mirror: Config.mirrorSecondary && i % 2 == 1)
+            let r = Renderer(gpu: gpu, conductor: conductor, world: world, mirror: Config.mirrorSecondary && i % 2 == 1)
             view.delegate = r
             w.contentView = view
+            if i == 0 && trip {
+                let label = NSTextField(labelWithString: "")
+                label.font = .monospacedSystemFont(ofSize: 15, weight: .medium)
+                label.textColor = NSColor(white: 1, alpha: 0.85)
+                label.shadow = { let s = NSShadow(); s.shadowBlurRadius = 6; s.shadowColor = .black; return s }()
+                label.frame = NSRect(x: 28, y: 22, width: screen.frame.width - 56, height: 24)
+                label.alphaValue = 0
+                view.addSubview(label)
+                hud = label
+            }
             w.orderFrontRegardless()
             windows.append(w)
             renderers.append(r)
@@ -123,6 +144,23 @@ final class Saver {
         windows.first?.makeKey()
         hideCursor()
         startAudio()
+        if trip {
+            setKeepAwake(true)
+            flashHUD("Trip Mode:  → or Space morph   ↑ mutate   Esc or click to exit")
+        }
+    }
+
+    private var hudToken = 0
+    private func flashHUD(_ text: String) {
+        guard let hud else { return }
+        hudToken += 1
+        let token = hudToken
+        hud.stringValue = text
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.3; hud.animator().alphaValue = 1 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            guard let self, self.hudToken == token else { return }
+            NSAnimationContext.runAnimationGroup { $0.duration = 1.2; hud.animator().alphaValue = 0 }
+        }
     }
 
     func hide() {
@@ -139,6 +177,10 @@ final class Saver {
         }
         windows.removeAll()
         renderers.removeAll()
+        world = nil
+        hud = nil
+        trip = false
+        conductor.onSceneChange = nil
         source?.stop()
         source = nil
         audioStatus = "off"
@@ -196,14 +238,14 @@ final class Saver {
         guard isShowing else { return }
         let now = CACurrentMediaTime()
         if conductor.u.present > 0.5 { lastMusic = now }
-        setKeepAwake(Config.keepAwake && now - lastMusic < 90)
+        setKeepAwake(trip || (Config.keepAwake && now - lastMusic < 90))
     }
 
     private func setKeepAwake(_ on: Bool) {
         if on && assertion == 0 {
             IOPMAssertionCreateWithName("PreventUserIdleDisplaySleep" as CFString,
                                         IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                        "Smoke & Mirrors: music is playing" as CFString, &assertion)
+                                        "Smoke & Mirrors is showing" as CFString, &assertion)
         } else if !on && assertion != 0 {
             IOPMAssertionRelease(assertion)
             assertion = 0
@@ -237,13 +279,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] e in
             guard let self, self.saver.isShowing else { return e }
             if CACurrentMediaTime() - self.saver.shownAt < 1.0 { return nil }
+            if self.saver.trip {
+                switch e.type {
+                case .keyDown:
+                    switch e.keyCode {
+                    case 53, 12: self.stop()                                  // Esc, Q
+                    case 124, 49: self.saver.conductor.skip()                 // →, Space
+                    case 126: self.saver.conductor.mutateNow()                // ↑
+                    default: break
+                    }
+                case .leftMouseDown, .rightMouseDown, .otherMouseDown: self.stop()
+                default: break
+                }
+                return nil
+            }
             self.stop()
             return nil
         }
         let a = CommandLine.arguments
-        if a.contains("--preview") { start() }
+        if a.contains("--preview") { start(trip: a.contains("--trip")) }
         if let i = a.firstIndex(of: "--preview-seconds"), i + 1 < a.count, let secs = Double(a[i + 1]) {
-            start()
+            start(trip: a.contains("--trip"))
             DispatchQueue.main.asyncAfter(deadline: .now() + secs) { self.stop(); NSApp.terminate(nil) }
         }
     }
@@ -264,9 +320,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if armed && canAutoStart() { armed = false; start() }
     }
 
-    func start() {
+    func start(trip: Bool = false) {
         guard !saver.isShowing else { return }
-        saver.show()
+        saver.show(trip: trip)
         guard saver.isShowing else { return }
         lastIdle = Sys.idleSeconds()
         exitTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.exitTick() }
@@ -281,6 +337,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Any input (even when we're not frontmost) resets the HID idle clock; that's our exit signal.
     func exitTick() {
+        if saver.trip {
+            // Trip Mode ignores mouse movement. Exit on Esc or a click, polled so it works even if we never became active.
+            if CACurrentMediaTime() - saver.shownAt > 1.0
+                && (CGEventSource.buttonState(.combinedSessionState, button: .left)
+                    || CGEventSource.keyState(.combinedSessionState, key: 53)) { stop() }
+            return
+        }
         let idle = Sys.idleSeconds()
         if CACurrentMediaTime() - saver.shownAt > 1.0 && idle + 0.02 < lastIdle { stop() }
         lastIdle = idle
@@ -306,9 +369,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func requestPermissionIfNeeded() {
         let pref = Config.audioSource
-        if (pref == "auto" || pref == "system") && !CGPreflightScreenCaptureAccess()
-            && !Config.d.bool(forKey: "askedScreenCapture") {
-            Config.d.set(true, forKey: "askedScreenCapture")
+        // macOS only shows the prompt once per app identity, so asking on every launch is harmless
+        if (pref == "auto" || pref == "system") && !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess()
         }
         if pref == "mic" && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
@@ -344,6 +406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         _ = add(menu, "Start Smoke & Mirrors Now", #selector(startNow))
+        _ = add(menu, "Trip Mode (Esc to exit, → morph)", #selector(startTrip))
         menu.addItem(.separator())
 
         let idleMenu = NSMenu()
@@ -367,6 +430,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         srcItem.submenu = srcMenu
         menu.addItem(srcItem)
 
+        let lenMenu = NSMenu()
+        for (beats, title) in [(16, "Short (16 beats)"), (32, "Medium (32 beats)"), (64, "Long (64 beats)")] {
+            _ = add(lenMenu, title, #selector(setSceneBeats(_:)), rep: beats, on: Config.sceneBeats == beats)
+        }
+        let lenItem = NSMenuItem(title: "Scene Length", action: nil, keyEquivalent: "")
+        lenItem.submenu = lenMenu
+        menu.addItem(lenItem)
+
         _ = add(menu, "Keep Display Awake While Music Plays", #selector(toggleKeepAwake), on: Config.keepAwake)
         _ = add(menu, "Mirror Secondary Screens", #selector(toggleMirror), on: Config.mirrorSecondary)
         menu.addItem(.separator())
@@ -389,6 +460,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // let the menu close and the click settle first
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.start() }
     }
+    @objc func startTrip() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.start(trip: true) }
+    }
+    @objc func setSceneBeats(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Int ?? 32, forKey: "sceneBeats") }
     @objc func setIdle(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Double ?? 10, forKey: "idleMinutes") }
     @objc func setSource(_ s: NSMenuItem) {
         Config.d.set(s.representedObject as? String ?? "auto", forKey: "audioSource")
@@ -429,6 +504,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - Entry
 
 let args = CommandLine.arguments
+if let i = args.firstIndex(of: "--transitions") {
+    let dir = i + 1 < args.count ? args[i + 1] : "snapshots"
+    exit(runTransitionGallery(dir: dir, width: 1536, height: 960))
+}
+if let i = args.firstIndex(of: "--director") {
+    let dir = i + 1 < args.count ? args[i + 1] : "snapshots"
+    exit(runDirectorSoak(dir: dir, width: 1536, height: 960, seconds: 96))
+}
 if let i = args.firstIndex(of: "--snapshot") {
     let dir = i + 1 < args.count ? args[i + 1] : "snapshots"
     var w = 1536, h = 960
