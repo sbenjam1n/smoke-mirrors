@@ -4,13 +4,14 @@ import MetalKit
 import QuartzCore
 import ImageIO
 
-// Must match `struct U` in Shaders.metal (20 floats, no padding).
+// Must match `struct U` in Shaders.metal (24 floats, no padding).
 struct Uniforms {
     var time: Float = 0, dt: Float = 1.0 / 60, resX: Float = 1, resY: Float = 1
     var bass: Float = 0, mid: Float = 0, high: Float = 0, level: Float = 0
     var beat: Float = 0, sinceBeat: Float = 10, segments: Float = 8, rot: Float = 0
     var fbRot: Float = 0, zoom: Float = 0.995, decay: Float = 0.955, flash: Float = 0
     var hue: Float = 0, fade: Float = 0, mirror: Float = 0, present: Float = 0
+    var sceneMix: Float = 0, travel: Float = 0, sgVariant: Float = 0, pad: Float = 0
 }
 
 // MARK: - GPU context (device + pipelines, shared by all screens)
@@ -73,9 +74,28 @@ final class Conductor {
     private var lastOnset: Double = -100
     var sectionBeats = 16                        // beats between mirror-count changes
 
+    // Scenes: 0 = Smoke & Mirrors, 1 = Stargate. "alternate" swaps every `alternateBeats` with a crossfade.
+    var visual = "alternate"                     // alternate | smoke | stargate
+    var alternateBeats = 64
+    var forcedVariant: Int?                      // testing: pin the Stargate variant
+    private var mixTarget: Float = 0
+    private var mixLinear: Float = 0
+    private var beatsInScene = 0
+    private var lastSwitch: Double = 0
+    var sceneName: String { mixTarget > 0.5 ? "Stargate" : "Smoke & Mirrors" }
+
     func reset(now: Double) {
         start = now; last = -1; beatCount = 0; lastSection = now; lastOnset = -100
         u = Uniforms()
+        switch visual {
+        case "smoke": mixTarget = 0
+        case "stargate": mixTarget = 1
+        default: mixTarget = Bool.random() ? 1 : 0
+        }
+        mixLinear = mixTarget
+        beatsInScene = 0; lastSwitch = now
+        u.sgVariant = Float(forcedVariant ?? Int.random(in: 0..<4))
+        u.travel = Float.random(in: 0..<100)
         segIdx = Int.random(in: 0..<segOptions.count)
         u.segments = segOptions[segIdx]
         u.hue = Float.random(in: 0..<1)
@@ -87,10 +107,20 @@ final class Conductor {
     /// Trip Mode controls.
     func skip() { nextSection(last >= 0 ? last : 0) }
     func shiftHue() { u.hue = (u.hue + 0.33).truncatingRemainder(dividingBy: 1); u.flash = 0.6 }
+    func toggleScene() { switchScene(last >= 0 ? last : 0) }
+
+    private func switchScene(_ now: Double) {
+        mixTarget = 1 - mixTarget
+        beatsInScene = 0
+        lastSwitch = now
+    }
 
     private func nextSection(_ now: Double) {
         segIdx = (segIdx + 1) % segOptions.count
         u.segments = segOptions[segIdx]
+        var v = Float(Int.random(in: 0..<4))          // Stargate: new slit orientation / texture
+        while v == u.sgVariant { v = Float(Int.random(in: 0..<4)) }
+        if u.sceneMix > 0.5 && forcedVariant == nil { u.sgVariant = v }
         dir = -dir
         u.flash = 1
         lastSection = now
@@ -117,7 +147,15 @@ final class Conductor {
         if f.onset {
             u.beat = 1; u.sinceBeat = 0; beatCount += 1; lastOnset = now
             if beatCount % max(4, sectionBeats) == 0 { nextSection(now) }
+            beatsInScene += 1
+            if visual == "alternate" && beatsInScene >= max(8, alternateBeats) { switchScene(now) }
         }
+        if visual == "alternate" && now - lastOnset > 6 && now - lastSwitch > 90 { switchScene(now) }
+        // crossfade between scenes over ~4 s
+        let step = fdt / 4
+        mixLinear = mixTarget > mixLinear ? min(mixTarget, mixLinear + step) : max(mixTarget, mixLinear - step)
+        u.sceneMix = mixLinear * mixLinear * (3 - 2 * mixLinear)
+        let m = u.sceneMix
         u.beat *= exp(-fdt * 4.5)
         u.sinceBeat += fdt
         u.flash *= exp(-fdt * 2.5)
@@ -125,9 +163,16 @@ final class Conductor {
 
         let k60 = fdt * 60
         u.rot += fdt * (0.05 + 0.4 * u.mid + 0.3 * u.beat) * dir
-        u.fbRot = dir * (0.0012 + 0.006 * u.mid + 0.012 * u.beat) * k60
-        u.zoom = pow(0.995 - 0.010 * u.bass - 0.022 * u.beat, k60)
-        u.decay = pow(0.94 + 0.03 * (1 - u.present), k60)
+        // feedback: smoke swirls gently; the stargate streaks hard outward (rushing toward you)
+        u.fbRot = (1 - m) * dir * (0.0012 + 0.006 * u.mid + 0.012 * u.beat) * k60
+        let zoomA = 0.995 - 0.010 * u.bass - 0.022 * u.beat
+        let zoomB = 0.985 - 0.015 * u.bass - 0.03 * u.beat
+        u.zoom = pow(zoomA + (zoomB - zoomA) * m, k60)
+        let decayA = 0.94 + 0.03 * (1 - u.present), decayB: Float = 0.84
+        u.decay = pow(decayA + (decayB - decayA) * m, k60)
+        // corridor speed: a slow drift in silence, a rush with the bass, a lunge on every kick
+        u.travel += fdt * (0.8 + 3.2 * u.bass + 6.0 * u.beat)
+        if u.travel > 10000 { u.travel -= 10000 }
         u.hue = (u.hue + fdt * (0.01 + 0.03 * u.mid)).truncatingRemainder(dividingBy: 1)
         u.time = Float(now - start)
         u.dt = fdt
@@ -219,6 +264,13 @@ func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, sil
         let gpu = try GPU(preferDiscrete: preferDiscrete)
         print("device: \(gpu.device.name)  size: \(width)x\(height)")
         let conductor = Conductor()
+        // honour -visual / -alternateBeats from the command line (UserDefaults argument domain)
+        conductor.visual = UserDefaults.standard.string(forKey: "visual") ?? "alternate"
+        let alt = UserDefaults.standard.integer(forKey: "alternateBeats")
+        if alt > 0 { conductor.alternateBeats = alt }
+        if UserDefaults.standard.object(forKey: "sgVariant") != nil {
+            conductor.forcedVariant = UserDefaults.standard.integer(forKey: "sgVariant")
+        }
         conductor.reset(now: 0)
         let renderer = Renderer(gpu: gpu, conductor: conductor, mirror: false)
         let synth = DemoSynth()

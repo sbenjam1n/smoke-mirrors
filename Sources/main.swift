@@ -20,6 +20,8 @@ enum Config {
             "mirrorSecondaryScreens": true,
             "respectVideoPlayback": true,     // don't start while something holds display-sleep off
             "sceneBeats": 16,                 // beats between mirror-count changes
+            "visual": "alternate",            // alternate | smoke | stargate
+            "alternateBeats": 64,             // beats per scene when alternating
         ])
     }
     static var idleSeconds: Double { d.double(forKey: "idleMinutes") * 60 }
@@ -30,6 +32,8 @@ enum Config {
     static var mirrorSecondary: Bool { d.bool(forKey: "mirrorSecondaryScreens") }
     static var respectVideo: Bool { d.bool(forKey: "respectVideoPlayback") }
     static var sceneBeats: Int { max(4, d.integer(forKey: "sceneBeats")) }
+    static var visual: String { d.string(forKey: "visual") ?? "alternate" }
+    static var alternateBeats: Int { max(8, d.integer(forKey: "alternateBeats")) }
 }
 
 // MARK: - System helpers
@@ -96,6 +100,8 @@ final class Saver {
         self.trip = trip
         session += 1
         conductor.sectionBeats = Config.sceneBeats
+        conductor.visual = Config.visual
+        conductor.alternateBeats = Config.alternateBeats
         shownAt = CACurrentMediaTime()
         lastMusic = shownAt
         prevApp = NSWorkspace.shared.frontmostApplication
@@ -141,7 +147,7 @@ final class Saver {
         startAudio()
         if trip {
             setKeepAwake(true)
-            flashHUD("Trip Mode:  → or Space next mirror   ↑ shift colour   Esc or click to exit")
+            flashHUD("Trip Mode:  Tab switch scene   → or Space next pattern   ↑ shift colour   Esc or click to exit")
         }
     }
 
@@ -279,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     case 53, 12: self.stop()                                  // Esc, Q
                     case 124, 49: self.saver.conductor.skip()                 // →, Space
                     case 126: self.saver.conductor.shiftHue()                 // ↑
+                    case 48, 1: self.saver.conductor.toggleScene()            // Tab, S
                     default: break
                     }
                 case .leftMouseDown, .rightMouseDown, .otherMouseDown: self.stop()
@@ -423,6 +430,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         srcItem.submenu = srcMenu
         menu.addItem(srcItem)
 
+        let visMenu = NSMenu()
+        for (key, title) in [("alternate", "Alternate (Smoke ↔ Stargate)"), ("smoke", "Smoke & Mirrors"), ("stargate", "Stargate")] {
+            _ = add(visMenu, title, #selector(setVisual(_:)), rep: key, on: Config.visual == key)
+        }
+        let visItem = NSMenuItem(title: "Visual", action: nil, keyEquivalent: "")
+        visItem.submenu = visMenu
+        menu.addItem(visItem)
+
         let lenMenu = NSMenu()
         for (beats, title) in [(8, "Short (8 beats)"), (16, "Medium (16 beats)"), (32, "Long (32 beats)")] {
             _ = add(lenMenu, title, #selector(setSceneBeats(_:)), rep: beats, on: Config.sceneBeats == beats)
@@ -456,6 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func startTrip() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.start(trip: true) }
     }
+    @objc func setVisual(_ s: NSMenuItem) { Config.d.set(s.representedObject as? String ?? "alternate", forKey: "visual") }
     @objc func setSceneBeats(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Int ?? 16, forKey: "sceneBeats") }
     @objc func setIdle(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Double ?? 10, forKey: "idleMinutes") }
     @objc func setSource(_ s: NSMenuItem) {
