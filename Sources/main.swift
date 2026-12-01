@@ -1,0 +1,446 @@
+import AppKit
+import MetalKit
+import AVFoundation
+import IOKit.pwr_mgt
+
+let kLabel = "com.user.smokemirrors"
+
+// MARK: - Config (defaults write com.user.smokemirrors <key> <value>)
+
+enum Config {
+    static let d = UserDefaults.standard
+    static func register() {
+        d.register(defaults: [
+            "idleMinutes": 10.0,              // 0 = never start automatically
+            "audioSource": "auto",            // auto | system | mic | demo | none
+            "keepAwakeWithMusic": false,      // hold the display awake while music plays
+            "renderScale": 0.5,               // fraction of native pixels to render
+            "maxFPS": 60,
+            "preferDiscreteGPU": false,
+            "mirrorSecondaryScreens": true,
+            "respectVideoPlayback": true,     // don't start while something holds display-sleep off
+        ])
+    }
+    static var idleSeconds: Double { d.double(forKey: "idleMinutes") * 60 }
+    static var audioSource: String { d.string(forKey: "audioSource") ?? "auto" }
+    static var keepAwake: Bool { d.bool(forKey: "keepAwakeWithMusic") }
+    static var renderScale: CGFloat { CGFloat(min(max(d.double(forKey: "renderScale"), 0.2), 1.0)) }
+    static var maxFPS: Int { max(15, d.integer(forKey: "maxFPS")) }
+    static var mirrorSecondary: Bool { d.bool(forKey: "mirrorSecondaryScreens") }
+    static var respectVideo: Bool { d.bool(forKey: "respectVideoPlayback") }
+}
+
+// MARK: - System helpers
+
+enum Sys {
+    static func idleSeconds() -> Double {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+    }
+    static func screenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+    static func someoneWantsDisplayAwake() -> Bool {
+        var status: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsStatus(&status) == kIOReturnSuccess,
+              let d = status?.takeRetainedValue() as? [String: Any] else { return false }
+        return ((d["PreventUserIdleDisplaySleep"] as? Int) ?? 0) > 0
+    }
+    /// Lets a background (non-frontmost) app hide the cursor. Private CGS property; no-op if unavailable.
+    static func allowBackgroundCursorControl() {
+        typealias DefConn = @convention(c) () -> Int32
+        typealias SetProp = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+        let h = UnsafeMutableRawPointer(bitPattern: -2)   // RTLD_DEFAULT
+        guard let c = dlsym(h, "_CGSDefaultConnection"), let s = dlsym(h, "CGSSetConnectionProperty") else { return }
+        let cid = unsafeBitCast(c, to: DefConn.self)()
+        _ = unsafeBitCast(s, to: SetProp.self)(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+}
+
+final class SaverWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+// MARK: - Saver: the full-screen show
+
+final class Saver {
+    private(set) var gpu: GPU?
+    private let conductor = Conductor()
+    private var windows: [NSWindow] = []
+    private var renderers: [Renderer] = []
+    private var source: AudioSource?
+    private var session = 0
+    private var cursorHidden = false
+    private var prevApp: NSRunningApplication?
+    private var assertion: IOPMAssertionID = 0
+    private var lastMusic: Double = 0
+    private(set) var shownAt: Double = 0
+    private(set) var audioStatus = "off"
+    var isShowing: Bool { !windows.isEmpty }
+
+    func prepareGPU() {
+        if gpu != nil { return }
+        do { gpu = try GPU(preferDiscrete: Config.d.bool(forKey: "preferDiscreteGPU")) }
+        catch { NSLog("SmokeMirrors: GPU/shader setup failed: \(error)") }
+    }
+
+    func show() {
+        guard !isShowing else { return }
+        prepareGPU()
+        guard let gpu else { return }
+        session += 1
+        shownAt = CACurrentMediaTime()
+        lastMusic = shownAt
+        prevApp = NSWorkspace.shared.frontmostApplication
+        conductor.reset(now: shownAt)
+
+        for (i, screen) in NSScreen.screens.enumerated() {
+            let w = SaverWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            w.setFrame(screen.frame, display: false)
+            w.level = .screenSaver
+            w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            w.backgroundColor = .black
+            w.isOpaque = true
+            w.hasShadow = false
+            w.isReleasedWhenClosed = false
+            w.acceptsMouseMovedEvents = true
+            let view = MTKView(frame: NSRect(origin: .zero, size: screen.frame.size), device: gpu.device)
+            view.colorPixelFormat = .bgra8Unorm
+            view.framebufferOnly = true
+            view.autoResizeDrawable = false
+            let s = screen.backingScaleFactor * Config.renderScale
+            view.drawableSize = CGSize(width: (screen.frame.width * s).rounded(), height: (screen.frame.height * s).rounded())
+            view.preferredFramesPerSecond = Config.maxFPS
+            let r = Renderer(gpu: gpu, conductor: conductor, mirror: Config.mirrorSecondary && i % 2 == 1)
+            view.delegate = r
+            w.contentView = view
+            w.orderFrontRegardless()
+            windows.append(w)
+            renderers.append(r)
+        }
+        NSApp.activate()
+        windows.first?.makeKey()
+        hideCursor()
+        startAudio()
+    }
+
+    func hide() {
+        guard isShowing else { return }
+        session += 1
+        let secs = CACurrentMediaTime() - shownAt
+        let fps = Double(renderers.first?.frames ?? 0) / max(secs, 0.001)
+        NSLog("SmokeMirrors: session ended after %.0fs, %.1f fps on %d screen(s), audio: %@",
+              secs, fps, windows.count, audioStatus)
+        for w in windows {
+            (w.contentView as? MTKView)?.isPaused = true
+            w.orderOut(nil)
+            w.contentView = nil
+        }
+        windows.removeAll()
+        renderers.removeAll()
+        source?.stop()
+        source = nil
+        audioStatus = "off"
+        showCursor()
+        setKeepAwake(false)
+        if let prev = prevApp, !prev.isTerminated {
+            NSApp.yieldActivation(to: prev)
+            prev.activate(options: [])
+        }
+        prevApp = nil
+    }
+
+    func rebuild() { if isShowing { hide(); show() } }
+
+    private func hideCursor() {
+        guard !cursorHidden else { return }
+        Sys.allowBackgroundCursorControl()
+        CGDisplayHideCursor(CGMainDisplayID())
+        cursorHidden = true
+    }
+
+    private func showCursor() {
+        guard cursorHidden else { return }
+        CGDisplayShowCursor(CGMainDisplayID())
+        cursorHidden = false
+    }
+
+    private func startAudio() {
+        let pref = Config.audioSource
+        let ring = conductor.ring
+        var chain: [AudioSource] = []
+        switch pref {
+        case "system": chain = [SystemAudioSource(ring: ring)]
+        case "mic": chain = [MicSource(ring: ring)]
+        case "demo": chain = [DemoSource(ring: ring)]
+        case "none": chain = []
+        default: chain = [SystemAudioSource(ring: ring), MicSource(ring: ring)]
+        }
+        let mySession = session
+        func attempt(_ i: Int) {
+            guard i < chain.count else { audioStatus = chain.isEmpty ? "off" : "no input (permission?)"; return }
+            let src = chain[i]
+            src.start { [weak self] ok in
+                guard let self else { return }
+                if self.session != mySession { if ok { src.stop() }; return }
+                if ok { self.source = src; self.audioStatus = src.name; NSLog("SmokeMirrors: audio from %@", src.name) }
+                else { attempt(i + 1) }
+            }
+        }
+        attempt(0)
+    }
+
+    /// Called ~1x/s while showing.
+    func maintenance() {
+        guard isShowing else { return }
+        let now = CACurrentMediaTime()
+        if conductor.u.present > 0.5 { lastMusic = now }
+        setKeepAwake(Config.keepAwake && now - lastMusic < 90)
+    }
+
+    private func setKeepAwake(_ on: Bool) {
+        if on && assertion == 0 {
+            IOPMAssertionCreateWithName("PreventUserIdleDisplaySleep" as CFString,
+                                        IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                        "Smoke & Mirrors: music is playing" as CFString, &assertion)
+        } else if !on && assertion != 0 {
+            IOPMAssertionRelease(assertion)
+            assertion = 0
+        }
+    }
+}
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let saver = Saver()
+    var statusItem: NSStatusItem?
+    var idleTimer: Timer?
+    var exitTimer: Timer?
+    var maintTimer: Timer?
+    var armed = true
+    var lastIdle: Double = 0
+    var systemSaverRunning = false
+    var eventMonitor: Any?
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        Config.register()
+        saver.prepareGPU()
+        setupStatusItem()
+        observeSystem()
+        requestPermissionIfNeeded()
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.idleTick() }
+        idleTimer?.tolerance = 0.2
+        eventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .mouseMoved, .flagsChanged]
+        ) { [weak self] e in
+            guard let self, self.saver.isShowing else { return e }
+            if CACurrentMediaTime() - self.saver.shownAt < 1.0 { return nil }
+            self.stop()
+            return nil
+        }
+        let a = CommandLine.arguments
+        if a.contains("--preview") { start() }
+        if let i = a.firstIndex(of: "--preview-seconds"), i + 1 < a.count, let secs = Double(a[i + 1]) {
+            start()
+            DispatchQueue.main.asyncAfter(deadline: .now() + secs) { self.stop(); NSApp.terminate(nil) }
+        }
+    }
+
+    // MARK: idle logic
+
+    func canAutoStart() -> Bool {
+        if systemSaverRunning || Sys.screenLocked() || CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return false }
+        if Config.respectVideo && Sys.someoneWantsDisplayAwake() { return false }
+        return true
+    }
+
+    func idleTick() {
+        guard !saver.isShowing else { return }
+        let threshold = Config.idleSeconds
+        let idle = Sys.idleSeconds()
+        if threshold <= 0 || idle < threshold { armed = true; return }
+        if armed && canAutoStart() { armed = false; start() }
+    }
+
+    func start() {
+        guard !saver.isShowing else { return }
+        saver.show()
+        guard saver.isShowing else { return }
+        lastIdle = Sys.idleSeconds()
+        exitTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.exitTick() }
+        maintTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.saver.maintenance() }
+    }
+
+    func stop() {
+        exitTimer?.invalidate(); exitTimer = nil
+        maintTimer?.invalidate(); maintTimer = nil
+        saver.hide()
+    }
+
+    /// Any input (even when we're not frontmost) resets the HID idle clock; that's our exit signal.
+    func exitTick() {
+        let idle = Sys.idleSeconds()
+        if CACurrentMediaTime() - saver.shownAt > 1.0 && idle + 0.02 < lastIdle { stop() }
+        lastIdle = idle
+    }
+
+    func observeSystem() {
+        let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.stop() }
+        }
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.stop() }
+        dnc.addObserver(forName: .init("com.apple.screensaver.didstart"), object: nil, queue: .main) { [weak self] _ in
+            self?.systemSaverRunning = true; self?.stop()
+        }
+        dnc.addObserver(forName: .init("com.apple.screensaver.didstop"), object: nil, queue: .main) { [weak self] _ in
+            self?.systemSaverRunning = false
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in self?.saver.rebuild() }
+    }
+
+    func requestPermissionIfNeeded() {
+        let pref = Config.audioSource
+        if (pref == "auto" || pref == "system") && !CGPreflightScreenCaptureAccess()
+            && !Config.d.bool(forKey: "askedScreenCapture") {
+            Config.d.set(true, forKey: "askedScreenCapture")
+            CGRequestScreenCaptureAccess()
+        }
+        if pref == "mic" && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        }
+    }
+
+    // MARK: menu bar
+
+    func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let img = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Smoke & Mirrors") {
+            img.isTemplate = true
+            item.button?.image = img
+        } else {
+            item.button?.title = "SM"
+        }
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        statusItem = item
+    }
+
+    private func add(_ menu: NSMenu, _ title: String, _ sel: Selector?, rep: Any? = nil, on: Bool = false) -> NSMenuItem {
+        let mi = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+        mi.target = self
+        mi.representedObject = rep
+        mi.state = on ? .on : .off
+        menu.addItem(mi)
+        return mi
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        _ = add(menu, "Start Smoke & Mirrors Now", #selector(startNow))
+        menu.addItem(.separator())
+
+        let idleMenu = NSMenu()
+        let cur = Config.d.double(forKey: "idleMinutes")
+        for m in [1.0, 2, 3, 5, 10, 15, 20, 30] {
+            _ = add(idleMenu, "\(Int(m)) min", #selector(setIdle(_:)), rep: m, on: cur == m)
+        }
+        idleMenu.addItem(.separator())
+        _ = add(idleMenu, "Never (manual only)", #selector(setIdle(_:)), rep: 0.0, on: cur == 0)
+        let idleItem = NSMenuItem(title: "Start After Idle", action: nil, keyEquivalent: "")
+        idleItem.submenu = idleMenu
+        menu.addItem(idleItem)
+
+        let srcMenu = NSMenu()
+        let src = Config.audioSource
+        for (key, title) in [("auto", "Auto (system audio, else mic)"), ("system", "System Audio"),
+                             ("mic", "Microphone"), ("demo", "Demo Beat"), ("none", "None")] {
+            _ = add(srcMenu, title, #selector(setSource(_:)), rep: key, on: src == key)
+        }
+        let srcItem = NSMenuItem(title: "Audio Source", action: nil, keyEquivalent: "")
+        srcItem.submenu = srcMenu
+        menu.addItem(srcItem)
+
+        _ = add(menu, "Keep Display Awake While Music Plays", #selector(toggleKeepAwake), on: Config.keepAwake)
+        _ = add(menu, "Mirror Secondary Screens", #selector(toggleMirror), on: Config.mirrorSecondary)
+        menu.addItem(.separator())
+
+        if CGPreflightScreenCaptureAccess() {
+            add(menu, "System audio: allowed", nil).isEnabled = false
+        } else {
+            _ = add(menu, "System audio: not allowed. Grant Access…", #selector(grantScreen))
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: add(menu, "Microphone: allowed", nil).isEnabled = false
+        default: _ = add(menu, "Microphone: not allowed. Grant Access…", #selector(grantMic))
+        }
+        _ = add(menu, "Restart (after granting access)", #selector(restart))
+        menu.addItem(.separator())
+        _ = add(menu, "Quit Smoke & Mirrors", #selector(quit))
+    }
+
+    @objc func startNow() {
+        // let the menu close and the click settle first
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.start() }
+    }
+    @objc func setIdle(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Double ?? 10, forKey: "idleMinutes") }
+    @objc func setSource(_ s: NSMenuItem) {
+        Config.d.set(s.representedObject as? String ?? "auto", forKey: "audioSource")
+        requestPermissionIfNeeded()
+    }
+    @objc func toggleKeepAwake() { Config.d.set(!Config.keepAwake, forKey: "keepAwakeWithMusic") }
+    @objc func toggleMirror() { Config.d.set(!Config.mirrorSecondary, forKey: "mirrorSecondaryScreens") }
+    @objc func grantScreen() {
+        CGRequestScreenCaptureAccess()
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    }
+    @objc func grantMic() {
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        } else {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+        }
+    }
+    @objc func restart() {
+        if ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == kLabel {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = ["kickstart", "-k", "gui/\(getuid())/\(kLabel)"]
+            try? p.run()
+        } else {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
+            try? p.run()
+            NSApp.terminate(nil)
+        }
+    }
+    @objc func quit() { NSApp.terminate(nil) }
+
+    func applicationWillTerminate(_ n: Notification) { saver.hide() }
+}
+
+// MARK: - Entry
+
+let args = CommandLine.arguments
+if let i = args.firstIndex(of: "--snapshot") {
+    let dir = i + 1 < args.count ? args[i + 1] : "snapshots"
+    var w = 1536, h = 960
+    if let j = args.firstIndex(of: "--size"), j + 1 < args.count {
+        let parts = args[j + 1].split(separator: "x").compactMap { Int($0) }
+        if parts.count == 2 { w = parts[0]; h = parts[1] }
+    }
+    exit(runSnapshot(dir: dir, width: w, height: h, preferDiscrete: args.contains("--discrete"), silent: args.contains("--silent")))
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
