@@ -439,6 +439,18 @@ if let i = args.firstIndex(of: "--snapshot") {
     exit(runSnapshot(dir: dir, width: w, height: h, preferDiscrete: args.contains("--discrete"), silent: args.contains("--silent")))
 }
 
+// Launched outside the LaunchAgent (Finder, or macOS's "Quit & Reopen" after a permission grant)?
+// Hand off to the agent so there's exactly one supervised instance. Dev runs pass arguments and skip this.
+if args.count == 1, ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] != kLabel,
+   FileManager.default.fileExists(atPath: NSHomeDirectory() + "/Library/LaunchAgents/\(kLabel).plist") {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    p.arguments = ["kickstart", "gui/\(getuid())/\(kLabel)"]
+    try? p.run()
+    p.waitUntilExit()
+    exit(0)
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
