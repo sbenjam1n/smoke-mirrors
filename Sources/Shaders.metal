@@ -1,44 +1,35 @@
-// Smoke & Mirrors: cellular-automata jukebox. Metal shaders, compiled at runtime.
+// Smoke & Mirrors: Metal shaders, compiled at runtime.
 // Override without rebuilding: copy this file to
 //   ~/Library/Application Support/SmokeMirrors/Shaders.metal
 // and edit it; it is loaded instead of the bundled copy on next start.
 //
-//   simStep           (compute)  one generation of an automaton, plus audio injection
-//   simSeedFromImage  (compute)  seed an incoming automaton from what is on screen (the morph)
-//   fcompose          (fragment) map grids to the screen, colour them, blend transitions, ghost trails
-//   fpost             (fragment) bloom, chromatic aberration, flash, vignette, grain
+// Two passes:
+//   fscene: feedback buffer; only light trails live here (spectrum rays, glints, beat glow)
+//   fpost:  drawn fresh every frame on top of the trails: smoke, shockwave, grading
 
 #include <metal_stdlib>
 using namespace metal;
 
-// Kinds: 0 cyclic CA, 1 Life-like / Generations, 2 Gray-Scott reaction-diffusion, 3 elementary 1D
-struct SimU {
-    int kind, w, h, frame;
-    float p0, p1, p2, p3;
-    float bass, mid, high, beat;
-    int nSplat, emit, reseed, mapping;
-    float emitR, emitGain, emitWedge, density;
-    float mirrors, rot, polarDir, scrAspect;
-};
-
 struct U {
     float time, dt, resX, resY;
     float bass, mid, high, level;
-    float beat, sinceBeat, zoom, decay;
-    float flash, hue, fade, screenMirror;
-    float present, fbRot, trans, effect;
-};
-
-struct SceneP {
-    float kind, mapping, mirrors, rot;
-    float palette, simW, simH, polarDir;
-    float stateCount, hueOff, pad0, pad1;
+    float beat, sinceBeat, segments, rot;
+    float fbRot, zoom, decay, flash;
+    float hue, fade, mirror, present;
 };
 
 struct VOut {
     float4 pos [[position]];
     float2 uv;
 };
+
+constant float3 kBlack  = float3(0.006, 0.002, 0.005);
+constant float3 kWine   = float3(0.20, 0.008, 0.045);
+constant float3 kCherry = float3(0.86, 0.015, 0.09);
+constant float3 kHot    = float3(1.00, 0.05, 0.22);
+constant float3 kAmber  = float3(1.00, 0.45, 0.10);
+constant float3 kSilver = float3(0.80, 0.82, 0.90);
+constant float3 kSmoke  = float3(0.42, 0.40, 0.47);
 
 vertex VOut vmain(uint vid [[vertex_id]]) {
     float2 p = float2(float((vid << 1) & 2), float(vid & 2));
@@ -49,408 +40,188 @@ vertex VOut vmain(uint vid [[vertex_id]]) {
 }
 
 // ---------------------------------------------------------------- helpers
-static inline uint pcg(uint v) {
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-static inline float rnd(uint2 g, uint f, uint salt) {
-    return float(pcg(g.x + pcg(g.y + pcg(f * 7u + salt)))) * 2.3283064e-10;
-}
-
 static inline float hash21(float2 p) {
     uint2 q = as_type<uint2>(int2(floor(p)));
-    return float(pcg(q.x + pcg(q.y))) * 2.3283064e-10;
+    q *= uint2(1597334673u, 3812015801u);
+    uint n = (q.x ^ q.y) * 1597334673u;
+    return float(n) * 2.3283064e-10;
 }
 
 static inline float vnoise(float2 p) {
     float2 i = floor(p);
     float2 f = p - i;
     float2 u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash21(i), hash21(i + float2(1, 0)), u.x),
-               mix(hash21(i + float2(0, 1)), hash21(i + float2(1, 1)), u.x), u.y);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-static inline uint2 wrapc(int2 c, int w, int h) {
-    return uint2((c.x % w + w) % w, (c.y % h + h) % h);
-}
-
-static inline float2 rot2(float2 v, float a) {
-    float c = cos(a), s = sin(a);
-    return float2(c * v.x - s * v.y, s * v.x + c * v.y);
-}
-
-// Inigo Quilez cosine palettes
-static inline float3 pal(float t, int id) {
-    float3 a = float3(0.5), b = float3(0.5), c = float3(1.0), d;
-    switch (id % 7) {
-        case 0: d = float3(0.00, 0.33, 0.67); break;                                   // spectrum
-        case 1: d = float3(0.00, 0.10, 0.20); break;                                   // ember / teal
-        case 2: d = float3(0.30, 0.20, 0.20); break;                                   // dusk
-        case 3: c = float3(1.0, 1.0, 0.5); d = float3(0.80, 0.90, 0.30); break;        // acid
-        case 4: c = float3(1.0, 0.7, 0.4); d = float3(0.00, 0.15, 0.20); break;        // vapor
-        case 5: c = float3(2.0, 1.0, 0.0); d = float3(0.50, 0.20, 0.25); break;        // candy
-        default: a = float3(0.8, 0.5, 0.4); b = float3(0.2, 0.4, 0.2);
-                 c = float3(2.0, 1.0, 1.0); d = float3(0.00, 0.25, 0.25); break;       // copper
+static inline float fbm(float2 p, int oct) {
+    float s = 0.0, a = 0.5;
+    const float2x2 m = float2x2(float2(1.6, 1.2), float2(-1.2, 1.6));
+    for (int i = 0; i < oct; i++) {
+        s += a * vnoise(p);
+        p = m * p + float2(3.1, 1.7);
+        a *= 0.5;
     }
-    return a + b * cos(6.2831853 * (c * t + d));
+    return s;
+}
+
+static inline float3 accentColor(float hue) {
+    return mix(kHot, kAmber, 0.5 + 0.5 * sin(hue * 6.2831853));
+}
+
+static inline float3 specColor(float x, float hue) {
+    float3 c = mix(kCherry, accentColor(hue), smoothstep(0.15, 0.6, x));
+    return mix(c, kSilver, smoothstep(0.65, 1.0, x));
 }
 
 static inline float2 screenP(float2 uv, constant U &u) {
     return float2((uv.x - 0.5) * (u.resX / u.resY), 0.5 - uv.y);   // y up, height = 1
 }
 
-// Fold the plane into N mirrored wedges.
-static inline float2 kaleido(float2 p, float N, float rot) {
-    float seg = 6.2831853 / max(N, 1.0);
-    float a = atan2(p.y, p.x) + rot;
-    float ka = a - seg * floor(a / seg);
-    ka = abs(ka - 0.5 * seg);
-    return length(p) * float2(cos(ka), sin(ka));
+struct Kal { float2 kp; float fi; float ka; float seg; };
+
+// Fold the plane into N mirrored wedges (the mirrors).
+static inline Kal kaleido(float2 p, constant U &u) {
+    Kal k;
+    float N = max(u.segments, 2.0);
+    k.seg = 2.0 * M_PI_F / N;
+    float a = atan2(p.y, p.x) + u.rot;
+    float ka = a - k.seg * floor(a / k.seg);
+    k.ka = abs(ka - 0.5 * k.seg);                  // [0, seg/2]
+    k.kp = length(p) * float2(cos(k.ka), sin(k.ka));
+    k.fi = k.ka / (0.5 * k.seg);                   // 0 = wedge centre, 1 = mirror seam
+    return k;
 }
 
-// ---------------------------------------------------------------- simulation
-kernel void simStep(texture2d<float, access::read> src [[texture(0)]],
-                    texture2d<float, access::write> dst [[texture(1)]],
-                    constant SimU &s [[buffer(0)]],
-                    constant float *spec [[buffer(1)]],
-                    constant float4 *splats [[buffer(2)]],
-                    uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= uint(s.w) || gid.y >= uint(s.h)) return;
-    int2 g = int2(gid);
-    uint f = uint(s.frame);
-    float aspect = float(s.w) / float(s.h);
-    float2 sp = float2(((float(g.x) + 0.5) / float(s.w) - 0.5) * aspect, 0.5 - (float(g.y) + 0.5) / float(s.h));
-    float r0 = rnd(gid, f, 1u);
+static inline float breathe(constant U &u) { return 0.004 * sin(u.time * 1.3); }
+static inline float ringR0(constant U &u) { return 0.15 + 0.035 * u.bass + 0.04 * u.beat + breathe(u); }
 
-    if (s.reseed != 0) {
-        float4 o = float4(0.0, 0.0, 0.0, 1.0);
-        if (s.kind == 0) o.x = floor(r0 * s.p0);
-        else if (s.kind == 1) o.x = r0 < s.density ? 1.0 : 0.0;
-        else if (s.kind == 2) {
-            bool on = rnd(gid / 6u, 7u, 3u) < 0.05;
-            o.xy = on ? float2(0.5, 0.25 + 0.1 * r0) : float2(1.0, 0.0);
-        } else o.x = (g.y == 0 && (r0 < 0.004 || g.x == s.w / 2)) ? 1.0 : 0.0;
-        dst.write(o, gid);
-        return;
-    }
-
-    // audio injection: kick splats + the spectrum ring
-    bool inject = false;
-    for (int i = 0; i < s.nSplat; i++) {
-        float4 sl = splats[i];   // xy centre (sim height units), z radius, w fill probability
-        if (length(sp - sl.xy) < sl.z && rnd(gid, f, 11u + uint(i)) < sl.w) inject = true;
-    }
-    if (s.emit != 0 && s.kind != 3) {
-        if (abs(length(sp) - s.emitR) < 1.2 / float(s.h)) {
-            float th = abs(atan2(sp.y, sp.x));
-            float v = spec[int(clamp(th / s.emitWedge, 0.0, 1.0) * 63.0)];
-            if (v > 0.35 && rnd(gid, f, 29u) < (v - 0.35) * s.emitGain) inject = true;
-        }
-    }
-
-    float4 c = src.read(gid);
-    float4 o = float4(0.0, 0.0, 0.0, 1.0);
-
-    if (s.kind == 0) {
-        // Cyclic CA: advance to the next colour when >= T neighbours already have it
-        int N = max(int(s.p0), 2), T = int(s.p1), R = int(s.p2);
-        bool vn = s.p3 > 0.5;
-        int st = int(c.x + 0.5) % N;
-        int nx = (st + 1) % N;
-        int cnt = 0;
-        for (int dy = -R; dy <= R; dy++) {
-            for (int dx = -R; dx <= R; dx++) {
-                if ((dx == 0 && dy == 0) || (vn && abs(dx) + abs(dy) > R)) continue;
-                int ns = int(src.read(wrapc(g + int2(dx, dy), s.w, s.h)).x + 0.5) % N;
-                cnt += (ns == nx) ? 1 : 0;
-            }
-        }
-        int out = cnt >= T ? nx : st;
-        if (inject) out = int(rnd(gid, f, 5u) * float(N));
-        o.x = float(out);
-        o.y = (out != st) ? 0.0 : min(c.y + 1.0, 250.0);          // generations since last change
-    } else if (s.kind == 1) {
-        // Life-like / Generations: S mask, B mask, C states (0 dead, 1 alive, 2.. dying)
-        uint S = uint(s.p0), B = uint(s.p1);
-        int C = max(int(s.p2), 2);
-        int st = int(c.x + 0.5);
-        if (st >= C) st = 0;
-        int n = 0;
-        for (int dy = -1; dy <= 1; dy++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                if (dx == 0 && dy == 0) continue;
-                n += (int(src.read(wrapc(g + int2(dx, dy), s.w, s.h)).x + 0.5) == 1) ? 1 : 0;
-            }
-        }
-        int out;
-        if (st == 0) out = ((B >> uint(n)) & 1u) ? 1 : 0;
-        else if (st == 1) out = ((S >> uint(n)) & 1u) ? 1 : (C > 2 ? 2 : 0);
-        else out = (st + 1 < C) ? st + 1 : 0;
-        if (inject) out = 1;
-        o.x = float(out);
-        o.y = out == 1 ? 1.0 : c.y * (C > 2 ? 0.8 : 0.93);         // heat trail
-    } else if (s.kind == 2) {
-        // Gray-Scott (Karl Sims' formulation, 3x3 Laplacian, dt = 1)
-        float2 lap = -c.xy;
-        lap += 0.2 * (src.read(wrapc(g + int2(1, 0), s.w, s.h)).xy + src.read(wrapc(g + int2(-1, 0), s.w, s.h)).xy
-                    + src.read(wrapc(g + int2(0, 1), s.w, s.h)).xy + src.read(wrapc(g + int2(0, -1), s.w, s.h)).xy);
-        lap += 0.05 * (src.read(wrapc(g + int2(1, 1), s.w, s.h)).xy + src.read(wrapc(g + int2(-1, 1), s.w, s.h)).xy
-                     + src.read(wrapc(g + int2(1, -1), s.w, s.h)).xy + src.read(wrapc(g + int2(-1, -1), s.w, s.h)).xy);
-        float U = c.x, V = c.y;
-        float uvv = U * V * V;
-        U += 1.0 * lap.x - uvv + s.p0 * (1.0 - U);
-        V += 0.5 * lap.y + uvv - (s.p0 + s.p1) * V;
-        if (inject) { U = 0.5; V = 0.25 + 0.2 * rnd(gid, f, 9u); }
-        o.xy = saturate(float2(U, V));
-    } else {
-        // Elementary CA: row 0 is the newest generation, older rows scroll down
-        if (g.y == 0) {
-            int rule = int(s.p0);
-            int l = int(src.read(wrapc(g + int2(-1, 0), s.w, s.h)).x + 0.5);
-            int m = int(c.x + 0.5);
-            int rr = int(src.read(wrapc(g + int2(1, 0), s.w, s.h)).x + 0.5);
-            int out = (rule >> ((l << 2) | (m << 1) | rr)) & 1;
-            if (s.emit != 0) {   // the spectrum flips bits in the newest row
-                float v = spec[int(float(g.x) / float(s.w) * 63.0)];
-                if (v > 0.45 && rnd(gid, f, 41u) < (v - 0.45) * s.emitGain * 0.03) out = 1 - out;
-            }
-            if (inject) out = 1;
-            o.x = float(out);
-            o.y = s.p1;                                             // hue stamp at birth
-        } else {
-            o = src.read(uint2(g.x, g.y - 1));
-        }
-    }
-    dst.write(o, gid);
-}
-
-// Seed a fresh grid from the picture currently on screen: each cell looks up where it will
-// appear under its own mapping, so the new automaton starts out *as* the old image.
-kernel void simSeedFromImage(texture2d<float, access::sample> img [[texture(0)]],
-                             texture2d<float, access::write> dst [[texture(1)]],
-                             constant SimU &s [[buffer(0)]],
-                             uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= uint(s.w) || gid.y >= uint(s.h)) return;
+// ---------------------------------------------------------------- pass 1: light trails (feedback)
+fragment float4 fscene(VOut in [[stage_in]],
+                       constant U &u [[buffer(0)]],
+                       constant float *spec [[buffer(1)]],
+                       texture2d<float> prev [[texture(0)]]) {
     constexpr sampler ls(address::clamp_to_zero, filter::linear);
-    float2 cu = (float2(gid) + 0.5) / float2(s.w, s.h);
-    float2 p;
-    if (s.kind == 3) {
-        if (s.mapping == 2) {
-            float seg = 6.2831853 / max(s.mirrors, 1.0);
-            float a = seg * (0.5 + 0.5 * cu.x) - s.rot;
-            float r = (s.polarDir > 0.0 ? cu.y : 1.0 - cu.y) * 0.95;
-            p = r * float2(cos(a), sin(a));
-        } else {
-            p = float2(cu.x * 0.5 * s.scrAspect, 0.5 - cu.y);
-        }
-    } else {
-        float2 sp = float2((cu.x - 0.5) * float(s.w) / float(s.h), 0.5 - cu.y);
-        if (s.mapping == 1) {
-            float seg = 6.2831853 / max(s.mirrors, 1.0);
-            float a = 0.5 * seg + atan2(sp.y, sp.x) - s.rot;
-            p = length(sp) * float2(cos(a), sin(a));
-        } else {
-            p = sp;
-        }
-    }
-    float3 c = img.sample(ls, float2(p.x / s.scrAspect + 0.5, 0.5 - p.y)).rgb;
-    float lum = dot(c, float3(0.3, 0.59, 0.11));
-    float r = rnd(gid, uint(s.frame), 77u);
-    float4 o = float4(0.0, 0.0, 0.0, 1.0);
-    if (s.kind == 0) {
-        o.x = floor(fract(lum * 2.2 + 0.08 * r) * max(s.p0, 2.0));
-    } else if (s.kind == 1) {
-        o.x = (lum > 0.28 && r < 0.85) ? 1.0 : 0.0;
-        o.y = saturate(lum);
-    } else if (s.kind == 2) {
-        float m = max(smoothstep(0.08, 0.4, lum), r < 0.02 ? 1.0 : 0.0);   // plus a sprinkle of fresh spots
-        o.xy = float2(1.0 - 0.5 * m, (0.22 + 0.06 * r) * m);
-    } else {
-        o.x = lum > 0.3 ? 1.0 : 0.0;
-        o.y = s.p1;
-    }
-    dst.write(o, gid);
-}
-
-// ---------------------------------------------------------------- colouring one scene
-static inline float alive(float v) { return (v > 0.5 && v < 1.5) ? 1.0 : 0.0; }
-
-static float3 sceneColor(constant SceneP &sc, texture2d<float> sim, float2 pz, float hue, float aspect) {
-    constexpr sampler sn(address::repeat, filter::nearest);
-    constexpr sampler sl(address::repeat, filter::linear);
-    int kind = int(sc.kind + 0.5), mapping = int(sc.mapping + 0.5), pid = int(sc.palette + 0.5);
-    float simAspect = sc.simW / sc.simH;
-    hue += sc.hueOff;
-
-    float2 suv;
-    bool outside = false;
-    if (kind == 3 && mapping == 0) {                       // waterfall (1D rules), mirrored left/right
-        suv = float2(abs(pz.x) / (0.5 * aspect), clamp(0.5 - pz.y, 0.0, 0.999));
-        outside = abs(pz.y) > 0.5;
-    } else if (mapping == 2) {                             // polar tunnel (1D rules)
-        float seg = 6.2831853 / max(sc.mirrors, 1.0);
-        float t = fract((atan2(pz.y, pz.x) + sc.rot) / seg);
-        float r = length(pz) / 0.95;
-        outside = r > 1.0;
-        float y = sc.polarDir > 0.0 ? r : 1.0 - r;
-        suv = float2(abs(t * 2.0 - 1.0), clamp(y, 0.0, 0.999));
-    } else {
-        float2 sp = mapping == 1 ? kaleido(pz, sc.mirrors, sc.rot) : pz;
-        suv = float2(sp.x / simAspect + 0.5, 0.5 - sp.y);
-    }
-
-    float4 s = kind == 2 ? sim.sample(sl, suv) : sim.sample(sn, suv);
-    float3 col = float3(0.0);
-    if (kind == 0) {
-        float N = max(sc.stateCount, 2.0);
-        float ramp = (s.x + 1.0) / N;                      // dark tail -> bright leading edge
-        float front = exp(-s.y * 1.2);                     // cells that just advanced
-        col = pal(0.35 * s.x / N + hue, pid) * (0.05 + 0.8 * pow(ramp, 1.4) + 0.35 * front * ramp);
-    } else if (kind == 1) {
-        float C = max(sc.stateCount, 2.0);
-        int st = int(s.x + 0.5);
-        if (st == 1) {                                     // outline blobs: interior cells stay dim
-            float2 tx = 1.0 / float2(sc.simW, sc.simH);
-            float n4 = alive(sim.sample(sn, suv + float2(tx.x, 0.0)).x) + alive(sim.sample(sn, suv - float2(tx.x, 0.0)).x)
-                     + alive(sim.sample(sn, suv + float2(0.0, tx.y)).x) + alive(sim.sample(sn, suv - float2(0.0, tx.y)).x);
-            col = mix(mix(pal(hue, pid), float3(1.0), 0.25) * 1.25, pal(hue + 0.3, pid) * 0.2, step(3.5, n4));
-        }
-        else if (st >= 2) col = pal(hue + 0.12 + 0.5 * s.x / C, pid) * (1.0 - s.x / C) * 0.9;
-        else col = pal(hue + 0.55, pid) * pow(s.y, 1.6) * 0.55;
-    } else if (kind == 2) {
-        float2 tx = 1.0 / float2(sc.simW, sc.simH);
-        float vx = sim.sample(sl, suv + float2(tx.x, 0.0)).y - sim.sample(sl, suv - float2(tx.x, 0.0)).y;
-        float vy = sim.sample(sl, suv - float2(0.0, tx.y)).y - sim.sample(sl, suv + float2(0.0, tx.y)).y;
-        float3 n = normalize(float3(-vx * 8.0, -vy * 8.0, 1.0));
-        float3 L = normalize(float3(-0.5, 0.6, 0.65));
-        float diff = max(dot(n, L), 0.0);
-        float spc = pow(max(dot(reflect(-L, n), float3(0.0, 0.0, 1.0)), 0.0), 24.0);
-        float m = smoothstep(0.06, 0.32, s.y);
-        col = pal(s.y * 1.6 + hue, pid) * m * (0.25 + 0.95 * diff) + spc * m * 0.7;
-    } else {
-        if (s.x > 0.5) {
-            float2 tx = 1.0 / float2(sc.simW, sc.simH);
-            float n4 = alive(sim.sample(sn, suv + float2(tx.x, 0.0)).x) + alive(sim.sample(sn, suv - float2(tx.x, 0.0)).x)
-                     + alive(sim.sample(sn, suv + float2(0.0, tx.y)).x) + alive(sim.sample(sn, suv - float2(0.0, tx.y)).x);
-            float bright = mix(1.6, 0.4, suv.y) * mix(1.0, 0.22, step(3.5, n4));
-            col = pal(s.y + sc.hueOff + suv.y * 0.35, pid) * bright;
-        }
-    }
-    return outside ? float3(0.0) : col;
-}
-
-// ---------------------------------------------------------------- compose: grids -> picture, transitions, trails
-fragment float4 fcompose(VOut in [[stage_in]],
-                         constant U &u [[buffer(0)]],
-                         constant SceneP &A [[buffer(1)]],
-                         constant SceneP &B [[buffer(2)]],
-                         texture2d<float> simA [[texture(0)]],
-                         texture2d<float> simB [[texture(1)]],
-                         texture2d<float> prev [[texture(2)]]) {
-    constexpr sampler fs(address::clamp_to_zero, filter::linear);
     float aspect = u.resX / u.resY;
     float2 p = screenP(in.uv, u);
-    float2 pz = p * (1.0 - 0.035 * u.bass - 0.05 * u.beat);
-    float3 col;
+    float r = length(p);
+    float t = u.time;
 
-    if (u.trans < 0.0) {
-        col = sceneColor(A, simA, pz, u.hue, aspect);
-    } else {
-        // Transitions. e: eased progress; mask 0 = outgoing, 1 = incoming; edge: glowing seam
-        float e = smoothstep(0.0, 1.0, u.trans);
-        float d = length(p) / 0.95;
-        float ang = atan2(p.y, p.x);
-        float2 pa = pz, pb = pz;
-        float mask = e, edge = 0.0;
-        int fx = int(u.effect + 0.5);
-        if (fx == 5) {                                           // Vortex: old twists down the drain, new unwinds out
-            pa = rot2(pz, e * e * 6.0 * (1.2 - d)) * (1.0 + 2.0 * e * e);
-            pb = rot2(pz, -(1.0 - e) * (1.0 - e) * 6.0 * (1.2 - d)) * (1.0 + 2.5 * (1.0 - e) * (1.0 - e));
-        } else if (fx == 6) {                                    // Melt: columns of the old screen slide away
-            float colN = floor((p.x + aspect) * 48.0);
-            float off = max(0.0, e * 1.7 - hash21(float2(colN, 3.0)) * 0.6) * 1.2;
-            pa = pz + float2(0.0, off);
-            float top = p.y + off - 0.5;
-            mask = smoothstep(-0.004, 0.004, top);
-            edge = exp(-abs(top) * 80.0) * step(0.001, off);
-        } else if (fx == 7) {                                    // Glitch: horizontal slices flip with jitter
-            float band = floor((p.y + 0.5) * 28.0);
-            float hb = hash21(float2(band, 7.0));
-            float h = hash21(float2(band, floor(u.time * 14.0)));
-            mask = step(hb, e * 1.05);
-            float jit = (h - 0.5) * 0.3 * sin(e * M_PI_F);
-            pa.x += jit;
-            pb.x -= jit * 0.5;
-            edge = step(abs(hb - e * 1.05), 0.04) * 0.35 * step(0.5, h);
-        }
-        float3 ca = sceneColor(A, simA, pa, u.hue, aspect);
-        float3 cb = sceneColor(B, simB, pb, u.hue, aspect);
-        float g = e * 1.12 - 0.06;                               // threshold sweep with soft ends
-        if (fx == 0) {                                           // Pixel Dissolve
-            float n = hash21(floor(in.uv * float2(u.resX, u.resY) / 8.0)) * 0.7 + vnoise(p * 6.0) * 0.3;
-            mask = smoothstep(n - 0.03, n + 0.03, g);
-            edge = exp(-abs(n - g) * 45.0);
-        } else if (fx == 1) {                                    // Iris
-            mask = 1.0 - smoothstep(g * 1.1 - 0.03, g * 1.1, d);
-            edge = exp(-abs(d - g * 1.1) * 50.0);
-        } else if (fx == 2) {                                    // Shards: kaleidoscope wedges flip one by one
-            float wi = floor((ang + M_PI_F) / 6.2831853 * 14.0);
-            float h = hash21(float2(wi, 1.0)) * 0.7 + d * 0.3;
-            mask = smoothstep(h - 0.02, h + 0.02, g);
-            edge = exp(-abs(h - g) * 60.0);
-        } else if (fx == 3) {                                    // Spiral
-            float th = fract(ang / 6.2831853 + d * 1.5) * 0.6 + d * 0.4;
-            mask = smoothstep(th - 0.03, th + 0.03, g);
-            edge = exp(-abs(th - g) * 50.0);
-        } else if (fx == 4) {                                    // Luma Burn: the dark parts of the old picture go first
-            float lum = saturate(dot(ca, float3(0.3, 0.59, 0.11)) * 1.4);
-            mask = smoothstep(lum - 0.06, lum + 0.06, g);
-            edge = exp(-abs(lum - g) * 30.0) * step(0.02, lum);
-        }
-        edge *= sin(e * M_PI_F);
-        col = mix(ca, cb, mask) + pal(u.hue + B.hueOff + 0.5, int(B.palette + 0.5)) * edge * 0.9;
-    }
+    // previous frame: zoomed outward, twisted, a little turbulent; trails cool toward smoky mauve
+    float2 q = p * u.zoom;
+    float cs = cos(u.fbRot), sn = sin(u.fbRot);
+    q = float2(cs * q.x - sn * q.y, sn * q.x + cs * q.y);
+    float2 turb = float2(vnoise(p * 4.0 + float2(t * 0.3, 0.0)),
+                         vnoise(p * 4.0 + float2(7.3, -t * 0.3))) - 0.5;
+    q += turb * (0.002 + 0.005 * u.high + 0.004 * u.beat);
+    q.y -= 0.0005;                                  // heat rises
+    float3 fb = prev.sample(ls, float2(q.x / aspect + 0.5, 0.5 - q.y)).rgb;
+    float fl = dot(fb, float3(0.299, 0.587, 0.114));
+    fb = mix(fb, fl * float3(0.75, 0.55, 0.70), 0.03);
+    fb *= u.decay;
 
-    // ghost trails: last frame, zoomed outward (harder on kicks) and twisted
-    float2 q = rot2(p * u.zoom, u.fbRot);
-    float3 fb = prev.sample(fs, float2(q.x / aspect + 0.5, 0.5 - q.y)).rgb * u.decay;
-    col = max(col, fb);
-    return float4(col, 1.0);
+    Kal k = kaleido(p, u);
+
+    // spectrum rays, mirrored into every wedge
+    float N = max(u.segments, 2.0);
+    float NB = floor(clamp(100.0 / N, 6.0, 16.0));
+    float bi = min(floor(k.fi * NB), NB - 1.0);
+    float bf = fract(k.fi * NB);
+    float si = (bi + 0.5) / NB * 63.0;
+    int i0 = int(si);
+    float sv = mix(spec[i0], spec[min(i0 + 1, 63)], si - float(i0));
+    float R0 = ringR0(u);
+    float L = 0.012 + 0.36 * sv * (0.6 + 0.4 * u.level);
+    float barMask = smoothstep(0.08, 0.22, bf) * smoothstep(0.92, 0.78, bf);
+    float radial = smoothstep(R0, R0 + 0.01, r) * (1.0 - smoothstep(R0 + L - 0.006, R0 + L + 0.006, r));
+    float along = saturate((r - R0) / max(L, 1e-3));
+    float3 rayCol = specColor(k.fi, u.hue);
+    float3 emiss = rayCol * barMask * radial * mix(1.0, 0.3, along) * (0.35 + 0.7 * sv);
+    emiss += rayCol * barMask * exp(-abs(r - (R0 + L)) * 260.0) * 1.2 * sv;
+
+    // glints on the highs
+    float2 g = k.kp * 26.0;
+    float2 gf = fract(g) - 0.5;
+    float h = hash21(floor(g) + 11.0);
+    float tw = fract(h * 13.7 + t * (0.4 + h));
+    float spk = step(0.9, h) * exp(-dot(gf, gf) * 40.0) * pow(sin(tw * M_PI_F), 12.0);
+    emiss += kSilver * spk * (0.05 + 1.4 * u.high) * smoothstep(R0 + 0.02, R0 + 0.2, r);
+
+    float3 col = fb + emiss * 0.18;
+    return float4(min(col, float3(6.0)), 1.0);
 }
 
-// ---------------------------------------------------------------- post
+// ---------------------------------------------------------------- pass 2: smoke, shockwave, grade
 fragment float4 fpost(VOut in [[stage_in]],
                       constant U &u [[buffer(0)]],
-                      constant SceneP &A [[buffer(1)]],
                       texture2d<float> src [[texture(0)]]) {
     constexpr sampler ls(address::clamp_to_edge, filter::linear);
     float2 uv = in.uv;
-    if (u.screenMirror > 0.5) uv.x = 1.0 - uv.x;
+    if (u.mirror > 0.5) uv.x = 1.0 - uv.x;
     float2 d = uv - 0.5;
+    float2 p = screenP(uv, u);
+    float r = length(p);
+    float t = u.time;
+    Kal k = kaleido(p, u);
+    float3 accent = accentColor(u.hue);
 
-    float ca = 0.002 + 0.010 * u.beat + 0.004 * u.high;
-    float3 col;
-    col.r = src.sample(ls, uv - d * ca).r;
-    col.g = src.sample(ls, uv).g;
-    col.b = src.sample(ls, uv + d * ca).b;
+    // --- smoke: domain-warped fbm in mirrored space; thin tendrils + soft body, lit red from the centre
+    float2 sp = k.kp * 2.2;
+    float tt = t * 0.06;
+    float2 w1 = float2(fbm(sp + float2(0.0, tt * 2.0), 4),
+                       fbm(sp + float2(5.2, 1.3) - tt * 1.5, 4));
+    float f = fbm(sp + 2.2 * w1 + float2(tt, -tt) + u.bass * 0.3, 5);
+    float body = smoothstep(0.48, 0.85, f);
+    float tendril = pow(saturate(1.0 - abs(f * 2.0 - 1.0) * 1.6), 6.0);
+    float light = exp(-r * 2.4) * (0.6 + 1.4 * u.bass + 1.0 * u.beat);
+    float3 smokeTint = mix(kSmoke, kCherry * 1.4, saturate(light * 0.9));
+    smokeTint = mix(smokeTint, kSilver, smoothstep(0.7, 0.95, f) * u.high);
+    float3 smoke = smokeTint * (0.18 * body + 0.55 * tendril) * (0.22 + 0.9 * light + 0.35 * u.level);
+    smoke *= smoothstep(1.4, 0.12, r);
 
+    // --- light trails from the feedback buffer, with beat-kicked chromatic aberration + bloom
+    float ca = 0.004 + 0.012 * u.beat + 0.004 * u.high;
+    float3 trails;
+    trails.r = src.sample(ls, uv - d * ca).r;
+    trails.g = src.sample(ls, uv).g;
+    trails.b = src.sample(ls, uv + d * ca).b;
     float2 px = 1.0 / float2(u.resX, u.resY);
     float3 bloom = float3(0.0);
     for (int i = 0; i < 8; i++) {
         float an = float(i) * 0.7853982 + 0.39;
         float2 o = float2(cos(an), sin(an));
-        bloom += max(src.sample(ls, uv + o * px * 6.0).rgb - 0.45, 0.0);
-        bloom += max(src.sample(ls, uv + o * px * 16.0).rgb - 0.45, 0.0) * 0.7;
+        bloom += max(src.sample(ls, uv + o * px * 7.0).rgb - 0.35, 0.0);
+        bloom += max(src.sample(ls, uv + o * px * 18.0).rgb - 0.35, 0.0) * 0.7;
     }
-    col += bloom * (0.07 + 0.06 * u.beat);
-    col += pal(u.hue + A.hueOff + 0.5, int(A.palette + 0.5)) * u.flash * 0.10;
 
-    col *= 1.0 - 0.6 * smoothstep(0.3, 0.9, length(d) * 1.25);
-    col = 1.0 - exp(-col * 1.25);
+    float R0 = ringR0(u);
+    float3 col = kBlack + kWine * 0.10 * smoothstep(1.0, 0.0, r);
+    col += smoke;
+    col += trails + bloom * (0.06 + 0.05 * u.beat);
+
+    // --- polygon shockwave on each kick (the N-gon matches the mirror count)
+    float rw = R0 + u.sinceBeat * 0.9;
+    float sd = abs(k.kp.x - rw);
+    float sw = (exp(-sd * 180.0) + 0.25 * exp(-sd * 25.0)) * exp(-u.sinceBeat * 3.2);
+    col += mix(accent, kSilver, 0.35) * sw * 0.9;
+
+    // --- silver mirror seams
+    float seamD = r * (0.5 * k.seg - k.ka);
+    col += kSilver * exp(-seamD * 700.0) * (0.02 + 0.10 * u.high) * smoothstep(R0, R0 + 0.2, r);
+
+    // --- section-change flash
+    col += accent * u.flash * 0.18 * smoothstep(1.1, 0.0, r);
+
+    // --- grade: ACES-ish tonemap, vignette, grain, gamma, fade-in
+    col = saturate((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14));
+    col *= 1.0 - 0.65 * smoothstep(0.25, 0.85, length(d) * 1.2);
     float gr = hash21(in.pos.xy + float2(fract(u.time * 7.13) * 1000.0, 0.0)) - 0.5;
-    col += gr * 0.02;
+    col += gr * 0.025 * (0.3 + col);
+    col = pow(max(col, 0.0), float3(1.0 / 2.2));
     col *= u.fade;
-    return float4(max(col, 0.0), 1.0);
+    return float4(col, 1.0);
 }

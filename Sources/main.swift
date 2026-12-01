@@ -19,7 +19,7 @@ enum Config {
             "preferDiscreteGPU": false,
             "mirrorSecondaryScreens": true,
             "respectVideoPlayback": true,     // don't start while something holds display-sleep off
-            "sceneBeats": 32,                 // beats per automaton before morphing to the next
+            "sceneBeats": 16,                 // beats between mirror-count changes
         ])
     }
     static var idleSeconds: Double { d.double(forKey: "idleMinutes") * 60 }
@@ -69,7 +69,6 @@ final class SaverWindow: NSWindow {
 final class Saver {
     private(set) var gpu: GPU?
     let conductor = Conductor()
-    private var world: World?
     private(set) var trip = false
     private var hud: NSTextField?
     private var windows: [NSWindow] = []
@@ -96,15 +95,11 @@ final class Saver {
         guard let gpu else { return }
         self.trip = trip
         session += 1
-        conductor.sceneBeats = Config.sceneBeats
-        conductor.onSceneChange = { [weak self] name in self?.flashHUD(name) }
+        conductor.sectionBeats = Config.sceneBeats
         shownAt = CACurrentMediaTime()
         lastMusic = shownAt
         prevApp = NSWorkspace.shared.frontmostApplication
-        let main = NSScreen.main ?? NSScreen.screens[0]
-        conductor.reset(now: shownAt, aspect: Float(main.frame.width / main.frame.height))
-        let world = World(gpu: gpu)
-        self.world = world
+        conductor.reset(now: shownAt)
 
         for (i, screen) in NSScreen.screens.enumerated() {
             let w = SaverWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -123,7 +118,7 @@ final class Saver {
             let s = screen.backingScaleFactor * Config.renderScale
             view.drawableSize = CGSize(width: (screen.frame.width * s).rounded(), height: (screen.frame.height * s).rounded())
             view.preferredFramesPerSecond = Config.maxFPS
-            let r = Renderer(gpu: gpu, conductor: conductor, world: world, mirror: Config.mirrorSecondary && i % 2 == 1)
+            let r = Renderer(gpu: gpu, conductor: conductor, mirror: Config.mirrorSecondary && i % 2 == 1)
             view.delegate = r
             w.contentView = view
             if i == 0 && trip {
@@ -146,7 +141,7 @@ final class Saver {
         startAudio()
         if trip {
             setKeepAwake(true)
-            flashHUD("Trip Mode:  → or Space morph   ↑ mutate   Esc or click to exit")
+            flashHUD("Trip Mode:  → or Space next mirror   ↑ shift colour   Esc or click to exit")
         }
     }
 
@@ -177,10 +172,8 @@ final class Saver {
         }
         windows.removeAll()
         renderers.removeAll()
-        world = nil
         hud = nil
         trip = false
-        conductor.onSceneChange = nil
         source?.stop()
         source = nil
         audioStatus = "off"
@@ -285,7 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     switch e.keyCode {
                     case 53, 12: self.stop()                                  // Esc, Q
                     case 124, 49: self.saver.conductor.skip()                 // →, Space
-                    case 126: self.saver.conductor.mutateNow()                // ↑
+                    case 126: self.saver.conductor.shiftHue()                 // ↑
                     default: break
                     }
                 case .leftMouseDown, .rightMouseDown, .otherMouseDown: self.stop()
@@ -406,7 +399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         _ = add(menu, "Start Smoke & Mirrors Now", #selector(startNow))
-        _ = add(menu, "Trip Mode (Esc to exit, → morph)", #selector(startTrip))
+        _ = add(menu, "Trip Mode (Esc to exit, → next)", #selector(startTrip))
         menu.addItem(.separator())
 
         let idleMenu = NSMenu()
@@ -431,10 +424,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(srcItem)
 
         let lenMenu = NSMenu()
-        for (beats, title) in [(16, "Short (16 beats)"), (32, "Medium (32 beats)"), (64, "Long (64 beats)")] {
+        for (beats, title) in [(8, "Short (8 beats)"), (16, "Medium (16 beats)"), (32, "Long (32 beats)")] {
             _ = add(lenMenu, title, #selector(setSceneBeats(_:)), rep: beats, on: Config.sceneBeats == beats)
         }
-        let lenItem = NSMenuItem(title: "Scene Length", action: nil, keyEquivalent: "")
+        let lenItem = NSMenuItem(title: "Mirror Change Every", action: nil, keyEquivalent: "")
         lenItem.submenu = lenMenu
         menu.addItem(lenItem)
 
@@ -463,7 +456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func startTrip() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.start(trip: true) }
     }
-    @objc func setSceneBeats(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Int ?? 32, forKey: "sceneBeats") }
+    @objc func setSceneBeats(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Int ?? 16, forKey: "sceneBeats") }
     @objc func setIdle(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Double ?? 10, forKey: "idleMinutes") }
     @objc func setSource(_ s: NSMenuItem) {
         Config.d.set(s.representedObject as? String ?? "auto", forKey: "audioSource")
@@ -504,14 +497,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - Entry
 
 let args = CommandLine.arguments
-if let i = args.firstIndex(of: "--transitions") {
-    let dir = i + 1 < args.count ? args[i + 1] : "snapshots"
-    exit(runTransitionGallery(dir: dir, width: 1536, height: 960))
-}
-if let i = args.firstIndex(of: "--director") {
-    let dir = i + 1 < args.count ? args[i + 1] : "snapshots"
-    exit(runDirectorSoak(dir: dir, width: 1536, height: 960, seconds: 96))
-}
 if let i = args.firstIndex(of: "--snapshot") {
     let dir = i + 1 < args.count ? args[i + 1] : "snapshots"
     var w = 1536, h = 960
