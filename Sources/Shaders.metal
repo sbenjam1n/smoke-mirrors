@@ -10,6 +10,12 @@
 //   3 Landscapes        false-colour aerial flyover with optical-printer style colour plates
 //   4 Alignment         prelude: a gas giant and its moons drifting into line, a gate opening
 //   5 Feedback          Hydra-inspired patches: the last frame modulates its own sampling
+//   6 Trinity           after Twin Peaks: The Return, Part 8: an endless push into a monochrome atomic cloud,
+//                       embers, a vortex inside, darkness, then a golden orb
+//   7 The Void          after Enter the Void: neon fractal "underwater life" on black, bokeh city lights, a light
+//   8 Phosphenes        Kluver form constants via the Bressloff-Cowan retino-cortical map, breathing and drifting
+//   9 Rail              an original rhythm-runner (after Thumper's mood): chrome track, hoops, kick bars, void
+// Flashes stay at beat rate (~2 Hz) and moderate: nothing strobes in the photosensitive range.
 //
 // Feedback operators (any chapter can dial them in; ideas from Hydra's modulate / modulateRotate /
 // modulateScale / modulateHue / colorama / posterize / diff, reimplemented here):
@@ -564,6 +570,184 @@ static float3 feedbackSource(int patch, float2 p, constant U &u, constant SceneP
     }
 }
 
+// ================================================================ 6: Trinity (after Twin Peaks: The Return, Part 8)
+
+// Log-polar coordinates: as `travel` grows the cloud streams out of the centre, an endless push-in.
+static float3 trinity(float2 p, constant U &u, constant SceneP &s) {
+    float r = length(p) + 1e-4;
+    float2 d = p / r;
+    float z = log(r) * 1.6 + s.travel;
+    float stage = s.progress;
+    float swirl = smoothstep(0.35, 0.7, stage) * 1.8;                 // inside the cloud: a vortex
+    float2 dd = rot2(d, swirl * z * 0.35 + u.time * 0.05 * swirl);
+    float2 w = float2(fbm(dd * 1.7 + float2(z * 0.8, -z * 0.3), 4), fbm(dd * 1.9 + float2(-z * 0.5, z * 0.9) + 4.7, 4));
+    float cloud = fbm(dd * 2.2 + 1.8 * w + float2(z * 1.1, z * 0.4), 4);
+    float billow = pow(smoothstep(0.45, 0.85, cloud), 1.5) * (0.25 + 0.6 * u.level + 0.4 * u.bass);
+    float core = exp(-r * (7.0 - 3.0 * u.bass)) * (0.6 + 1.2 * u.beat) * (1.0 - smoothstep(0.55, 0.8, stage));
+    float2 ec = float2(z * 7.0, atan2(p.y, p.x) * 18.0 / 3.14159);     // embers streaming outward
+    float2 ef = fract(ec);
+    float h = hash21(floor(ec));
+    float spark = step(0.94 - 0.05 * u.high, h) * exp(-abs(ef.y - 0.5) * 9.0)
+                * smoothstep(0.0, 0.4, ef.x) * smoothstep(1.0, 0.6, ef.x);
+    float v = billow * (0.5 + 0.8 * cloud) + core + spark * (0.8 + 1.6 * u.high) * smoothstep(0.03, 0.15, r);
+    v *= 1.0 - 0.75 * smoothstep(0.78, 0.95, stage);                  // the dark before the orb
+    return float3(v);
+}
+
+static float3 trinityPost(float2 p, float3 trails, float3 bloom, constant U &u, constant SceneP &s) {
+    float3 c = trails + bloom * s.bloomK;
+    float l = luma(c);
+    c = float3(l) * float3(1.0, 0.96, 0.9);                            // black and white, faintly warm
+    float g = hash21(p * u.resY + float2(floor(u.time * 24.0) * 17.0, 3.0)) - 0.5;
+    c += g * (0.05 + 0.04 * u.high) * (0.25 + l);                      // heavy film grain
+    float orb = smoothstep(0.75, 0.9, s.progress);
+    if (orb > 0.0) {
+        float r = length(p - float2(0.0, 0.02 * sin(u.time * 0.4)));
+        float3 gold = float3(1.0, 0.72, 0.28);
+        c += gold * orb * (exp(-r * 16.0) * (1.2 + 0.8 * u.bass) + exp(-r * 4.0) * 0.25 + smoothstep(0.045, 0.04, r) * 0.8);
+    }
+    return c;
+}
+
+// ================================================================ 7: The Void (after Enter the Void)
+
+static inline float3 neon(float t) {                                   // red neon, violet and cyan accents
+    float x = fract(t);
+    float3 a = float3(1.0, 0.06, 0.16), b = float3(0.75, 0.1, 1.0), c = float3(0.1, 0.75, 1.0);
+    return x < 0.6 ? mix(a, b, x / 0.6) : mix(b, c, (x - 0.6) / 0.4);
+}
+
+// Fractal neon organisms: iterate z -> |z| / |z|^2 + c and light the filaments where successive radii agree.
+static float3 voidFern(float2 p, constant U &u, constant SceneP &s) {
+    float2 z = rot2(p, s.rot) * (1.5 - 0.3 * u.bass);
+    if (s.segments > 2.5) z = kaleido(z, s.segments, 0.0).kp;
+    float2 c = float2(-0.66, -0.55) + 0.1 * float2(sin(u.time * 0.07 + s.hueOff * 6.0), cos(u.time * 0.051))
+             + float2(0.05, -0.04) * u.mid;
+    float prev = 0.0;
+    float3 col = float3(0.0);
+    for (int i = 0; i < 11; i++) {
+        z = abs(z) / max(dot(z, z), 1e-4) + c;
+        float l = length(z);
+        col += neon(float(i) * 0.02 + u.hue * 0.1 + s.hueOff * 0.2) * exp(-abs(l - prev) * 12.0);
+        prev = l;
+    }
+    col = max(col * 0.11 - 0.04, 0.0);                                  // crush the haze: neon on black
+    return col * (0.5 + 0.9 * u.bass + 0.7 * u.beat) * (1.0 - 0.7 * smoothstep(0.55, 0.8, s.progress));
+}
+
+static float3 voidPost(float2 p, float3 trails, float3 bloom, constant U &u, constant SceneP &s) {
+    float3 c = trails + bloom * s.bloomK;
+    float amt = smoothstep(0.45, 0.7, s.progress);                     // bokeh: drifting over a neon city
+    if (amt > 0.0) {
+        for (int l = 0; l < 2; l++) {
+            float sc = l == 0 ? 6.0 : 11.0;
+            float2 g = p * sc + float2(u.time * 0.15 * float(l + 1), s.travel * 0.3);
+            float2 id = floor(g), f = fract(g) - 0.5;
+            float h = hash21(id + float(l) * 7.0);
+            float2 o = float2(hash21(id + 3.0), hash21(id + 9.0)) - 0.5;
+            float rad = 0.18 + 0.15 * h;
+            float disc = smoothstep(rad, rad * 0.85, length(f - o * 0.4)) * step(0.55, h);
+            float tw = 0.6 + 0.4 * sin(u.time * (1.0 + 2.0 * h) + h * 30.0);
+            c += neon(h * 0.8 + 0.1) * disc * tw * (0.25 + 0.6 * u.level) * (l == 0 ? 0.6 : 0.35) * amt;
+        }
+    }
+    float birth = smoothstep(0.82, 1.0, s.progress);                   // a tunnel of warm light opens
+    float r = length(p);
+    c += float3(1.0, 0.75, 0.8) * birth * (exp(-r * 3.0) * 1.2 + exp(-abs(r - birth * 0.5) * 30.0) * 0.4);
+    c = mix(c, max(float3(0.0), 1.1 - c) * 0.7, u.beat * 0.18 * smoothstep(0.3, 0.7, u.bass));  // mild kick inversion
+    return c;
+}
+
+// ================================================================ 8: Phosphenes (form constants)
+
+// A planform in cortical coordinates X = (log r, theta) (Bressloff & Cowan's retino-cortical map).
+// Angular frequencies stay whole numbers so nothing seams at theta = pi.
+static float planform(int type, float2 X, float n) {
+    switch (type % 6) {
+        case 0: return cos(X.x * 9.0);                                 // tunnel: rings
+        case 1: return cos(X.y * n);                                    // funnel: rays
+        case 2: return cos(X.x * 7.0 + X.y * floor(n * 0.5));           // spiral
+        case 3: {                                                       // honeycomb lattice
+            float m = floor(0.433 * n + 0.5);
+            return (cos(X.x * 6.0) + cos(3.0 * X.x + m * X.y) + cos(-3.0 * X.x + m * X.y)) / 1.5 - 0.5;
+        }
+        case 4: return cos(X.x * 8.0) * cos(X.y * floor(n * 0.5));      // checkerboard
+        default: {                                                      // cobweb: thin spokes and rings
+            float spokes = 1.0 - smoothstep(0.0, 0.12, abs(sin(X.y * floor(n * 0.5))));
+            float rings = 1.0 - smoothstep(0.0, 0.12, abs(sin(X.x * 5.0)));
+            return max(spokes, rings) * 2.0 - 1.0;
+        }
+    }
+}
+
+static float3 phosphenes(float2 p, constant U &u, constant SceneP &s) {
+    float r = length(p) + 1e-3;
+    float th = atan2(p.y, p.x);
+    float breathe = 0.05 * sin(u.time * 0.5) + 0.09 * u.bass;          // surfaces "breathe"
+    float2 X = float2(log(r) * (1.0 + breathe) - s.travel, th + s.rot);
+    float2 wp = float2(fbm(p * 2.0 + u.time * 0.05, 3), fbm(p * 2.0 + 7.0 - u.time * 0.04, 3)) - 0.5;
+    X += wp * float2(0.5, 0.35);                                        // "drifting"
+    float n = max(s.segments, 4.0);
+    float v = planform(int(s.texA + 0.5), X, n);
+    if (s.texMix > 0.001) v = mix(v, planform(int(s.texB + 0.5), X, n), s.texMix);
+    float line = exp(-abs(v) * (6.0 + 6.0 * u.high));                  // bright fringes where the pattern crosses zero
+    float band = smoothstep(0.3, 0.9, v);
+    float3 tint = sgPal(X.x * 0.12 + u.hue + s.hueOff), tint2 = sgPal(X.x * 0.12 + u.hue + s.hueOff + 0.4);
+    float fovea = smoothstep(0.02, 0.12, r);
+    float3 c = (tint * line * (0.5 + 1.2 * u.level + 0.8 * u.beat) + tint2 * band * 0.25) * fovea;
+    return c + float3(1.0, 0.95, 0.9) * exp(-r * 25.0) * 0.4 * (0.5 + u.bass);
+}
+
+static float3 phosphenePost(float2 p, float3 trails, float3 bloom, constant U &u, constant SceneP &s) {
+    float3 c = trails + bloom * s.bloomK + float3(0.03, 0.03, 0.04);  // eigengrau: the dark is never black
+    float sn = hash21(p * u.resY * 0.5 + float2(floor(u.time * 30.0) * 13.0, 1.0)) - 0.5;
+    return c + sn * (0.03 + 0.08 * u.high);                             // visual snow
+}
+
+// ================================================================ 9: Rail (an original rhythm-runner)
+
+static inline float trackX(float z) { return 1.8 * sin(z * 0.09) + 0.9 * sin(z * 0.041 + 1.3); }
+
+static float3 rail(float2 p, constant U &u, constant SceneP &s, constant float *spec) {
+    float hue = u.hue + s.hueOff;
+    float T = s.travel;
+    float2 shake = float2(hash21(float2(floor(u.time * 40.0), 1.0)), hash21(float2(floor(u.time * 40.0), 2.0))) - 0.5;
+    float2 q = rot2(p + shake * 0.012 * u.beat, -(trackX(T + 6.0) - trackX(T)) * 0.12);   // bank into the curves
+    const float horizon = 0.08, H = 0.22;
+    float3 accent = sgPal(hue);
+    float2 vp = q - float2(0.0, horizon);
+    float vr = length(vp);
+    float rings = exp(-abs(fract(log(vr + 1e-3) * 1.5 - T * 0.08) - 0.5) * 10.0);
+    float3 col = kCherry * rings * 0.10 * smoothstep(0.02, 0.4, vr) + accent * exp(-vr * 9.0) * (0.35 + 0.8 * u.level);
+    if (q.y < horizon - 0.001) {
+        float z = H / (horizon - q.y);
+        float zz = z + T;
+        float x = q.x * z - (trackX(zz) - trackX(T));
+        const float W = 0.55;
+        float edge = abs(x) - W;
+        float on = smoothstep(0.02, -0.02, edge);
+        float fog = exp(-z * 0.035);
+        float seam = smoothstep(0.44, 0.5, abs(fract(zz * 0.5) - 0.5));
+        float lanes = smoothstep(0.035, 0.0, abs(abs(x) - W / 3.0)) + smoothstep(0.02, 0.0, abs(x));
+        float sheen = pow(0.5 + 0.5 * sin(x * 2.0 + zz * 0.03), 6.0);
+        float sv = spec[int(min(abs(x) / W, 1.0) * 40.0)];
+        float3 surf = float3(0.02, 0.02, 0.03) + float3(0.5, 0.52, 0.6) * sheen * 0.12
+                    + accent * seam * (0.15 + 0.8 * u.bass) + (sgPal(hue + 0.3) + 0.2) * lanes * (0.15 + 0.9 * sv);
+        float rails = exp(-abs(edge) * 60.0 / (1.0 + z * 0.15)) * (0.8 + 1.2 * u.beat);
+        float zr = 1.0 + 30.0 * exp(-u.sinceBeat * 2.6);               // each kick: a bar of light comes at you
+        float bar = exp(-abs(z - zr) / zr * 20.0) * exp(-u.sinceBeat * 1.4) * on;
+        col = mix(col, surf * fog, on) + ((accent + 0.3) * rails + float3(1.0, 0.9, 0.8) * bar * 1.4) * fog;
+    }
+    for (int i = 0; i < 6; i++) {                                       // hoops standing over the track
+        float zg = (floor(T / 9.0) + float(i) + 1.0) * 9.0 - T;
+        float X = trackX(T + zg) - trackX(T);
+        float2 c = float2(X / zg, horizon + (0.55 - H) / zg);
+        float d = abs(length(q - c) - 0.62 / zg);
+        col += (sgPal(hue + float(i) * 0.12) + 0.2) * exp(-d * 260.0 * zg / (zg + 4.0)) * exp(-zg * 0.04) * (0.6 + 1.0 * u.beat);
+    }
+    return col;
+}
+
 // ================================================================ dispatch
 
 static float3 sceneFeed(constant SceneP &s, float3 fb, float2 p, constant U &u, constant float *spec,
@@ -579,6 +763,10 @@ static float3 sceneFeed(constant SceneP &s, float3 fb, float2 p, constant U &u, 
             if (s.texMix > 0.001) e = mix(e, feedbackSource(int(s.texB + 0.5), p, u, s), s.texMix);
             break;
         }
+        case 6: e = trinity(p, u, s); break;
+        case 7: e = voidFern(p, u, s); break;
+        case 8: e = phosphenes(p, u, s); break;
+        case 9: e = rail(p, u, s, spec); break;
         default: e = float3(0.0); break;
     }
     float3 sum = fb * s.keep + e * s.gain;
@@ -601,6 +789,10 @@ static float3 scenePost(constant SceneP &s, float2 p, float3 trails, float3 bloo
         }
         case 3: return applyPlate(trails + bloom * s.bloomK, s, hue);
         case 5: return trails + bloom * s.bloomK;
+        case 6: return trinityPost(p, trails, bloom, u, s);
+        case 7: return voidPost(p, trails, bloom, u, s);
+        case 8: return phosphenePost(p, trails, bloom, u, s);
+        case 9: return trails + bloom * s.bloomK;
         default: return alignmentPost(p, trails, u, s);
     }
 }

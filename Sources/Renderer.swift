@@ -71,7 +71,10 @@ final class GPU {
 
 // MARK: - Chapters
 
-enum ChapterKind: Int { case smoke = 0, corridor = 1, cosmos = 2, landscape = 3, alignment = 4, feedback = 5 }
+enum ChapterKind: Int {
+    case smoke = 0, corridor = 1, cosmos = 2, landscape = 3, alignment = 4, feedback = 5
+    case trinity = 6, void = 7, phosphenes = 8, rail = 9
+}
 
 /// One stretch of the journey. Its pattern and colour plate evolve slowly while it plays.
 struct Chapter {
@@ -114,6 +117,14 @@ struct Chapter {
         return c
     }
     static func alignment(_ d: Double) -> Chapter { Chapter(kind: .alignment, name: "Alignment", duration: d) }
+    static func trinity(_ d: Double) -> Chapter { Chapter(kind: .trinity, name: "Trinity", duration: d) }
+    static func void(_ d: Double) -> Chapter { Chapter(kind: .void, name: "The Void", duration: d) }
+    static func phosphenes(_ d: Double) -> Chapter {
+        var c = Chapter(kind: .phosphenes, name: "Phosphenes", duration: d)
+        c.tex = Int.random(in: 0..<6)
+        return c
+    }
+    static func rail(_ d: Double) -> Chapter { Chapter(kind: .rail, name: "Rail", duration: d) }
     static func feedback(_ d: Double) -> Chapter {
         var c = Chapter(kind: .feedback, name: "Feedback", duration: d)
         c.tex = Int.random(in: 0..<4)
@@ -156,6 +167,25 @@ final class Conductor {
             return [.smoke(.infinity)]
         case "stargate":
             return [.corridor(vertical: true, 150, firstArt: 0), .corridor(vertical: false, 150)]
+        case "part8": return [.trinity(180)]
+        case "void": return [.void(170)]
+        case "phosphenes": return [.phosphenes(180)]
+        case "rail": return [.rail(160)]
+        case "tour":
+            // the 2001 journey, with the new worlds woven in where their moods fit
+            var list: [Chapter] = first ? [.alignment(40)] : []
+            list += [.corridor(vertical: true, 140, firstArt: first ? 0 : nil),
+                     .cosmos(jewels: false, 100),
+                     .trinity(150),
+                     .corridor(vertical: false, 130),
+                     .cosmos(jewels: true, 90),
+                     .void(140),
+                     .feedback(110),
+                     .phosphenes(140),
+                     .landscape(140),
+                     .rail(130),
+                     .smoke(120)]
+            return list
         default:
             var list: [Chapter] = first ? [.alignment(40)] : []
             list += [.corridor(vertical: true, 150, firstArt: first ? 0 : nil),
@@ -224,7 +254,9 @@ final class Conductor {
         switch cur.kind {
         case .smoke: nextSection(&cur, nowish)
         case .cosmos: cur.jewels.toggle(); if !cur.jewels { cur.jewelLevel = 0 }
-        case .corridor, .landscape, .feedback: cur.texTimer = -1e9; cur.plateTimer = -1e9
+        case .corridor, .landscape, .feedback, .phosphenes: cur.texTimer = -1e9; cur.plateTimer = -1e9
+        case .trinity, .void: cur.start -= cur.duration.isFinite ? cur.duration * pace * 0.2 : 0   // next stage
+        case .rail: cur.hueOff += 0.3
         case .alignment: break
         }
     }
@@ -302,7 +334,8 @@ final class Conductor {
         c.beats += 1
         switch c.kind {
         case .smoke: if c.beats % max(4, sectionBeats) == 0 { nextSection(&c, now) }
-        case .feedback: if c.beats % 16 == 0 { c.segIdx = (c.segIdx + 1) % segOptions.count; c.dir = -c.dir }
+        case .feedback, .void, .phosphenes:
+            if c.beats % 16 == 0 { c.segIdx = (c.segIdx + 1) % segOptions.count; c.dir = -c.dir }
         default: break
         }
     }
@@ -436,6 +469,49 @@ final class Conductor {
             p.ca = q.ca; p.bloomK = q.bloomK
             p.segments = [6, 8, 5, 7, 3, 4][c.segIdx % 6]
             p.rot = c.rot
+        case .trinity:                                   // pushing into the cloud: zoom-out feedback, log-polar travel
+            c.travel += fdt * (0.35 + 1.2 * u.bass + 2.0 * u.beat)
+            p.travel = c.travel
+            p.zoom = pow(0.988 - 0.012 * u.bass, k60)
+            p.decay = pow(0.88, k60)
+            let dark = 1 - 0.85 * Float(max(0, min(1, (Double(c.progress) - 0.78) / 0.15)))   // trails fade before the orb
+            p.keep = 0.5 * dark; p.gain = 0.38
+            p.ca = 0.002 + 0.006 * u.beat
+            p.bloomK = 0.1
+        case .void:
+            c.rot += fdt * (0.03 + 0.2 * u.mid) * c.dir
+            c.travel += fdt * (0.2 + 0.6 * u.bass)
+            p.rot = c.rot
+            p.travel = c.travel
+            p.segments = [0, 6, 8, 0, 5, 10, 0, 7][c.segIdx % 8]       // sometimes mirrored, sometimes free
+            p.zoom = pow(1.0 - 0.004 * u.bass, k60)
+            p.decay = pow(0.86, k60)
+            p.keep = 0.5; p.gain = 0.7
+            p.colorama = 0.0015 * k60
+            p.ca = 0.004 + 0.012 * u.beat
+            p.bloomK = 0.14
+        case .phosphenes:
+            evolve(&c, now, fdt, texCount: 6, texPeriod: 25, plates: [0], platePeriod: 1e9)
+            c.travel += fdt * (0.25 + 0.8 * u.bass + 1.5 * u.beat)
+            c.rot += fdt * (0.05 + 0.3 * u.mid) * c.dir
+            p.travel = c.travel
+            p.rot = c.rot
+            p.segments = [12, 16, 8, 20, 10, 14, 24, 18][c.segIdx % 8]
+            p.zoom = pow(0.999, k60)
+            p.decay = pow(0.9, k60)
+            p.keep = 0.75; p.gain = 0.35
+            p.modHue = 2.0 * k60
+            p.colorama = 0.0008 * k60
+            p.ca = 0.003 + 0.008 * u.beat
+            p.bloomK = 0.09
+        case .rail:
+            c.travel += fdt * (4.0 + 7.0 * u.bass + 9.0 * u.beat)
+            p.travel = c.travel
+            p.zoom = pow(0.99 - 0.01 * u.beat, k60)
+            p.decay = pow(0.7, k60)
+            p.keep = 0.35; p.gain = 0.8
+            p.ca = 0.004 + 0.02 * u.beat
+            p.bloomK = 0.1
         case .alignment:
             p.zoom = 1
             p.decay = pow(0.9, k60)
@@ -547,6 +623,10 @@ func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, sil
             case .landscape: c = .landscape(.infinity)
             case .alignment: c = .alignment(16)
             case .feedback: c = .feedback(.infinity)
+            case .trinity: c = .trinity(Double(d.integer(forKey: "chapterSeconds") > 0 ? d.integer(forKey: "chapterSeconds") : 60))
+            case .void: c = .void(Double(d.integer(forKey: "chapterSeconds") > 0 ? d.integer(forKey: "chapterSeconds") : 60))
+            case .phosphenes: c = .phosphenes(.infinity)
+            case .rail: c = .rail(.infinity)
             }
             if d.object(forKey: "tex") != nil { c.tex = d.integer(forKey: "tex") }
             if d.object(forKey: "plate") != nil { c.plate = d.integer(forKey: "plate") }
@@ -587,7 +667,8 @@ func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, sil
             if shots.contains(i) {
                 let path = "\(dir)/frame_\(String(format: "%05d", i)).png"
                 savePNG(target, path: path)
-                print(String(format: "%@  t=%.1fs  %@%@", path, Double(i) / 60, conductor.chapterName as NSString,
+                print(String(format: "%@  t=%.1fs  %@ p=%.2f%@", path, Double(i) / 60, conductor.chapterName as NSString,
+                             conductor.cur.progress,
                              conductor.inc.map { " -> \($0.name) (\(Int(conductor.u.mix * 100))%)" } ?? ""))
             }
         }

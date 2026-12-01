@@ -20,7 +20,7 @@ enum Config {
             "mirrorSecondaryScreens": true,
             "respectVideoPlayback": true,     // don't start while something holds display-sleep off
             "sceneBeats": 16,                 // beats between mirror-count changes
-            "visual": "journey",              // journey | smoke | stargate
+            "visual": "tour",                 // tour | journey | part8 | void | phosphenes | rail | smoke | stargate
             "pace": 1.0,                      // chapter lengths: 1.5 unhurried, 1 normal, 0.6 brisk
         ])
     }
@@ -33,7 +33,7 @@ enum Config {
     static var respectVideo: Bool { d.bool(forKey: "respectVideoPlayback") }
     static var sceneBeats: Int { max(4, d.integer(forKey: "sceneBeats")) }
     static var visual: String {
-        let v = d.string(forKey: "visual") ?? "journey"
+        let v = d.string(forKey: "visual") ?? "tour"
         return v == "alternate" ? "journey" : v
     }
     static var pace: Double { min(max(d.double(forKey: "pace"), 0.3), 3.0) }
@@ -436,7 +436,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(srcItem)
 
         let visMenu = NSMenu()
-        for (key, title) in [("journey", "Journey (2001)"), ("smoke", "Smoke & Mirrors"), ("stargate", "Star Gate Only")] {
+        for (key, title) in [("tour", "Grand Tour (everything)"), ("journey", "Journey (2001)"),
+                             ("part8", "Trinity (Part 8)"), ("void", "The Void"), ("phosphenes", "Phosphenes"),
+                             ("rail", "Rail"), ("smoke", "Smoke & Mirrors"), ("stargate", "Star Gate Only")] {
             _ = add(visMenu, title, #selector(setVisual(_:)), rep: key, on: Config.visual == key)
         }
         let visItem = NSMenuItem(title: "Visual", action: nil, keyEquivalent: "")
@@ -484,7 +486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func startTrip() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.start(trip: true) }
     }
-    @objc func setVisual(_ s: NSMenuItem) { Config.d.set(s.representedObject as? String ?? "journey", forKey: "visual") }
+    @objc func setVisual(_ s: NSMenuItem) { Config.d.set(s.representedObject as? String ?? "tour", forKey: "visual") }
     @objc func setPace(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Double ?? 1.0, forKey: "pace") }
     @objc func setSceneBeats(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Int ?? 16, forKey: "sceneBeats") }
     @objc func setIdle(_ s: NSMenuItem) { Config.d.set(s.representedObject as? Double ?? 10, forKey: "idleMinutes") }

@@ -13,6 +13,17 @@ An audio-reactive screensaver for macOS 14+ (Metal, no Xcode needed). By default
 | Landscapes | aerial Hebrides / Scottish mountains / Monument Valley recoloured "with different colour filters… in an optical printer" | bass dips the altitude and speeds the flight; highs light the contours |
 | Smoke & Mirrors | the original: kaleidoscopic smoke, spectrum rays, polygon shockwaves (an iris of sorts) | as before |
 
+**More worlds.** The default **Grand Tour** weaves these in between the 2001 chapters. Each can also be pinned from menu → Visual:
+
+| mode | inspired by | what you see / how the music drives it |
+|---|---|---|
+| Trinity | the atomic-test montage in *Twin Peaks: The Return*, Part 8 | an endless monochrome push into a roiling cloud (log-polar zoom), embers streaming past, a vortex inside, darkness, then a golden orb. Bass drives the push and the turbulence, highs the embers |
+| The Void | the abstract trip scenes of *Enter the Void* ("underwater forms of life… made of neon lights… the background black") | red neon fractal "ferns" (an iterated fold fractal) pulsing on black, then drifting bokeh city lights, then a tunnel of light. Bass pulses the organisms, mids morph them |
+| Phosphenes | Klüver's form constants, via the Bressloff–Cowan retino-cortical model | cortical planforms mapped through the log-polar map become tunnels, funnels, spirals, honeycombs, checkerboards and cobwebs, morphing into one another. Surfaces "breathe" with the bass and drift; eigengrau and visual snow sit underneath |
+| Rail | the mood of the rhythm-violence game *Thumper* (an original take, not the game) | a dark chrome track banking through a red void, spectrum-lit lanes, hoops, and a bar of light charging at you on every kick |
+
+Safety: every flash is beat-locked (about 2 Hz at most) and moderate. Nothing strobes in the 3–30 Hz photosensitive range.
+
 Chapters run 1½ to 2½ minutes (menu → Pacing), evolve slowly inside (artwork, terrain and colour plates blend over 5 to 7 seconds), and change on a kick with a 10-second crossfade. One full Journey is about 15 minutes.
 
 **Feedback operators.** These ideas come from [Hydra](https://hydra.ojack.xyz) and are reimplemented in `Shaders.metal`, available to any chapter: the last frame modulates its own lookup (`modAmt`), rotates it by colour (`modRot`), zooms it by brightness (`modScale`), or pushes it along colour-channel differences (`modHue`). On top of that come a compounding hue rotation (`colorama`), posterisation and a `diff` combine.
@@ -43,12 +54,12 @@ It's a menu-bar app (✨ icon), not a `.saver` bundle, because macOS screen save
 | respectVideoPlayback | true | don't start while video holds the display awake |
 | mirrorSecondaryScreens | true | |
 | sceneBeats | 16 | Smoke & Mirrors: beats between mirror-count changes |
-| visual | journey | journey, smoke, stargate (menu: Visual) |
+| visual | tour | tour, journey, part8, void, phosphenes, rail, smoke, stargate (menu: Visual) |
 | pace | 1.0 | chapter length multiplier: 1.5 unhurried, 1 normal, 0.6 brisk (menu: Pacing) |
 
 ## Hacking
 - Edit visuals without rebuilding: copy `Sources/Shaders.metal` to `~/Library/Application Support/SmokeMirrors/Shaders.metal`; it's loaded instead on next start.
-- Offscreen render + GPU benchmark (no window, no permissions): `build/SmokeMirrors.app/Contents/MacOS/SmokeMirrors --snapshot DIR [--size 1536x960] [--silent] [--discrete]`. Add `-chapter 0..5` (smoke, star gate, cloud tank, landscapes, alignment, feedback) with `-orient 1 -tex N -plate N -jewels 1` to hold one look, or `-visual journey -pace 0.12 -seconds 200 -shots 20` to fast-forward the whole Journey
+- Offscreen render + GPU benchmark (no window, no permissions): `build/SmokeMirrors.app/Contents/MacOS/SmokeMirrors --snapshot DIR [--size 1536x960] [--silent] [--discrete]`. Add `-chapter 0..9` (smoke, star gate, cloud tank, landscapes, alignment, feedback, trinity, void, phosphenes, rail; add `-chapterSeconds N` to compress a staged one) with `-orient 1 -tex N -plate N -jewels 1` to hold one look, or `-visual journey -pace 0.12 -seconds 200 -shots 20` to fast-forward the whole Journey
 - Live preview: `.../SmokeMirrors -audioSource demo --trip --preview-seconds 20`
 - Log: `~/Library/Logs/SmokeMirrors.log`
 - Signing: `./make-signing-identity.sh` (one time) creates a local certificate so rebuilds keep the same identity and macOS keeps the permissions. Without it, builds are ad-hoc signed, and macOS asks again after every rebuild.
