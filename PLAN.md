@@ -215,3 +215,22 @@ boundary by about 1.5–3 s, which is fine for a soft director.
 - Chroma features. https://en.wikipedia.org/wiki/Chroma_feature
 - Clavier à lumières, Scriabin's colour circle. https://en.wikipedia.org/wiki/Clavier_%C3%A0_lumi%C3%A8res
 - Avendano & Jot, frequency-domain upmix and panning index. https://www.ee.columbia.edu/~dpwe/papers/Aven03-unmix.pdf
+
+## Status (2026-12-01): all four built, installed, commit 21757fa
+
+Measured with the demo song (5 cycles, 5 keys) through `--snapshot`:
+- **Drops** were found within 0.15 s of the real drop in every cycle, with no false drops. The build's
+  snare roll originally faked one. Fixed by requiring a sudden jump (fast vs 2 s bass envelope) and by
+  capping how fast the full-bass reference forgets.
+- **Section boundaries** were found 2.5–4 s after each breakdown, build and drop.
+- In the Grand Tour, every chapter change after the first landed on a drop.
+- **Tension** went 0 → 0.84 through the build. **Calm** went to 0.99 in the breakdown. Release was a single
+  pulse.
+- **Keys** settled 2–9 s after each change. Minor keys report as their relative major (same notes,
+  same hue), so the "minor cools the shadows" cue only fires for clearly minor material. Chords
+  tracked every bar with about 1 s of lag.
+- **Stereo** pan per band read +0.78 for the right-panned hats; per-band pans and width behave as expected.
+  The visual effect is subtle when, as here, only light material is panned.
+- **Desktop melt** checked on a synthetic desktop, and live once (the real capture opened on the screen).
+- **Cost:** CPU about 0.03 ms per frame for all analysis. GPU about +0.4 ms per frame at 1536×960 versus the
+  previous build on the same machine.
