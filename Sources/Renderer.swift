@@ -5,12 +5,15 @@ import QuartzCore
 import ImageIO
 import simd
 
-// Must match `struct U` in Shaders.metal (16 floats, no padding).
+// Must match `struct U` in Shaders.metal (28 floats, no padding).
 struct Uniforms {
     var time: Float = 0, dt: Float = 1.0 / 60, resX: Float = 1, resY: Float = 1
     var bass: Float = 0, mid: Float = 0, high: Float = 0, level: Float = 0
     var beat: Float = 0, sinceBeat: Float = 10, flash: Float = 0, hue: Float = 0
     var fade: Float = 0, mirror: Float = 0, present: Float = 0, mix: Float = 0
+    var tension: Float = 0, release: Float = 0, calm: Float = 0, width: Float = 0   // song structure, stereo width
+    var panB: Float = 0, panM: Float = 0, panH: Float = 0, minor: Float = 0          // stereo pan, minor key
+    var melt: Float = 1, keyConf: Float = 0, pad0: Float = 0, pad1: Float = 0       // desktop melt progress
 }
 
 // Must match `struct SceneP` in Shaders.metal (36 floats, no padding).
@@ -33,6 +36,7 @@ final class GPU {
     let queue: MTLCommandQueue
     let scenePSO: MTLRenderPipelineState
     let postPSO: MTLRenderPipelineState
+    let blank: MTLTexture                        // stands in for the desktop when there isn't one
 
     static func shaderSource() throws -> String {
         let fm = FileManager.default
@@ -66,6 +70,11 @@ final class GPU {
         }
         scenePSO = try pso("fscene", .rgba16Float)
         postPSO = try pso("fpost", .bgra8Unorm)
+        let bd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
+        bd.usage = [.shaderRead]
+        blank = dev.makeTexture(descriptor: bd)!
+        var zero: UInt32 = 0
+        blank.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zero, bytesPerRow: 4)
     }
 }
 
@@ -137,8 +146,11 @@ struct Chapter {
 final class Conductor {
     let ring = SampleRing()
     lazy var analyzer = Analyzer(ring: ring)
+    lazy var harmony = Harmony(ring: ring)
+    let structure = Structure()
     private(set) var u = Uniforms()
-    private(set) var spectrum = [Float](repeating: 0, count: Analyzer.bandCount)
+    /// [0..63] band levels, [64..127] per-band stereo pan (-1 left ... 1 right)
+    private(set) var spectrum = [Float](repeating: 0, count: Analyzer.bandCount * 2)
     private(set) var bursts = [SIMD4<Float>](repeating: SIMD4(0, 0, 99, 0), count: 4)
     private(set) var cur = Chapter.smoke(.infinity)
     private(set) var inc: Chapter?
@@ -147,7 +159,10 @@ final class Conductor {
     var pace: Double = 1                         // >1 lets every chapter play out longer
     var sectionBeats = 16                        // Smoke & Mirrors: beats between mirror-count changes
     var forced: Chapter?                         // testing: hold one chapter
+    var followStructure = true                   // builds, drops and section boundaries steer the director
+    var keyColour = true                         // the music's key and chords steer the palette
     var onChapterChange: ((String) -> Void)?
+    var onEvent: ((String) -> Void)?             // listening log (tests)
 
     private let segOptions: [Float] = [8, 6, 12, 5, 10, 7, 16, 9]
     private var last: Double = -1, start: Double = 0, lastOnset: Double = -100
@@ -155,6 +170,8 @@ final class Conductor {
     private var plan: [Chapter] = []
     private var planIdx = 0
     private var burstIdx = 0
+    private var hueBase: Float = 0, hueSway: Float = 0, hueUser: Float = 0
+    private var clock: Double = 0                // shader time: slows in breakdowns, quickens in builds
 
     var chapterName: String { cur.name }
 
@@ -210,13 +227,19 @@ final class Conductor {
         onChapterChange?(name)
     }
 
-    func reset(now: Double) {
+    func reset(now: Double, melt: Bool = false) {
         start = now; last = -1; lastOnset = -100
         u = Uniforms()
-        u.hue = Float.random(in: 0..<1)
+        hueBase = Float.random(in: 0..<1); hueSway = 0; hueUser = 0
+        u.hue = hueBase
+        u.melt = melt ? 0 : 1
+        clock = 0
         for i in spectrum.indices { spectrum[i] = 0 }
         for i in bursts.indices { bursts[i] = SIMD4(0, 0, 99, 0) }
         analyzer.reset()
+        harmony.reset()
+        structure.reset()
+        harmony.onChange = { [weak self] msg in self?.onEvent?(msg) }
         if visual == "alternate" { visual = "journey" }
         if let f = forced {
             cur = f
@@ -230,13 +253,16 @@ final class Conductor {
         announce(cur.name)
     }
 
-    private func beginTransition(_ now: Double, to next: Chapter) {
+    /// The usual crossfade: 10 s (longer when unhurried), stretched to ~16 s in a breakdown.
+    private var normalFade: Double { 10 * max(1, pace) * (1 + 0.6 * Double(u.calm)) }
+
+    private func beginTransition(_ now: Double, to next: Chapter, fade: Double? = nil) {
         guard inc == nil else { return }
         var c = next
         c.start = now; c.texTimer = now; c.plateTimer = now; c.lastSection = now
         inc = c
         transStart = now
-        transDur = 10 * max(1, pace)
+        transDur = fade ?? normalFade
         announce(c.name)
     }
 
@@ -260,7 +286,8 @@ final class Conductor {
         case .alignment: break
         }
     }
-    func shiftHue() { u.hue = (u.hue + 0.33).truncatingRemainder(dividingBy: 1); u.flash = 0.6 }
+    func setHue(_ h: Float) { hueBase = h; u.hue = h }
+    func shiftHue() { hueBase += 0.33; hueUser += 0.33; u.flash = 0.6 }
 
     private func nextSection(_ c: inout Chapter, _ now: Double) {
         c.segIdx = (c.segIdx + 1) % segOptions.count
@@ -277,6 +304,9 @@ final class Conductor {
         let dt = last < 0 ? 1.0 / 60 : min(max(now - last, 1.0 / 240), 0.1)
         last = now
         let f = analyzer.analyze(dt: dt, now: now)
+        harmony.update(now: now)
+        let event = structure.update(f, dbs: analyzer.dbs, centers: analyzer.centers, chroma: harmony.chroma,
+                                     dt: dt, now: now)
         let fdt = Float(dt)
         func follow(_ cur: Float, _ target: Float, _ up: Float, _ down: Float) -> Float {
             cur + (target - cur) * (1 - exp(-(target > cur ? up : down) * fdt))
@@ -286,8 +316,21 @@ final class Conductor {
         u.high = follow(u.high, f.high, 30, 6)
         u.level = follow(u.level, f.level, 10, 2)
         u.present = follow(u.present, f.present ? 1 : 0, 2, 0.3)
-        let bands = analyzer.bands
-        for i in spectrum.indices { spectrum[i] = follow(spectrum[i], bands[i], 35, 7) }
+        let bands = analyzer.bands, pans = analyzer.pans
+        let nb = Analyzer.bandCount
+        for i in 0..<nb {
+            spectrum[i] = follow(spectrum[i], bands[i], 35, 7)
+            spectrum[nb + i] = follow(spectrum[nb + i], pans[i], 10, 10)
+        }
+        // stereo image
+        u.panB = follow(u.panB, f.panB, 4, 4)
+        u.panM = follow(u.panM, f.panM, 4, 4)
+        u.panH = follow(u.panH, f.panH, 4, 4)
+        u.width = follow(u.width, f.width, 3, 1)
+        // song structure
+        u.tension = followStructure ? follow(u.tension, structure.tension, 3, 1.5) : 0
+        u.calm = followStructure ? follow(u.calm, structure.calm, 1, 1) : 0
+        u.release *= exp(-fdt / 1.2)
 
         if f.onset {
             u.beat = 1; u.sinceBeat = 0; lastOnset = now
@@ -304,10 +347,16 @@ final class Conductor {
         u.sinceBeat += fdt
         u.flash *= exp(-fdt * 2.5)
 
-        // director: let each chapter play out, then land the change on a kick (or just go in silence)
+        if let event { onStructure(event, now) }
+
+        // director: let each chapter play out, then land the change on a kick (or just go in silence).
+        // Following the song, changes prefer drops and section boundaries (onStructure), so the timer
+        // is only the fallback, and it waits for a build to finish.
         if forced == nil && inc == nil && cur.duration.isFinite {
             let elapsed = now - cur.start, due = cur.duration * pace
-            if elapsed >= due && (f.onset || now - lastOnset > 3 || elapsed >= due + 4) {
+            let dueAt = followStructure ? due * 1.25 : due
+            let building = followStructure && structure.tension > 0.35 && elapsed < due * 1.7
+            if elapsed >= dueAt && !building && (f.onset || now - lastOnset > 3 || elapsed >= dueAt + 4) {
                 beginTransition(now, to: nextChapter())
             }
         }
@@ -321,10 +370,65 @@ final class Conductor {
         advance(&cur, now, fdt)
         if inc != nil { advance(&inc!, now, fdt) }
 
-        u.hue = (u.hue + fdt * (0.01 + 0.03 * u.mid)).truncatingRemainder(dividingBy: 1)
-        u.time = Float(now - start)
+        // colour: drift freely, or (when the music has a clear key) settle on the key's colour and sway with the chords
+        let free = fdt * (0.01 + 0.03 * u.mid)
+        if keyColour {
+            let w = min(0.85, harmony.keyConf)
+            var d = harmony.keyHue + hueUser + 0.04 * sin(u.time * 0.05) - hueBase
+            d -= d.rounded()
+            hueBase += (1 - w) * free + w * d * (1 - exp(-fdt / 6))
+            hueSway = follow(hueSway, w * harmony.chordSway, 0.8, 0.8)
+            u.minor = follow(u.minor, harmony.minor ? w : 0, 0.5, 0.5)
+            u.keyConf = harmony.keyConf
+        } else {
+            hueBase += free
+            hueSway = follow(hueSway, 0, 0.8, 0.8)
+            u.minor = follow(u.minor, 0, 0.5, 0.5)
+            u.keyConf = 0
+        }
+        hueBase -= floor(hueBase)
+        u.hue = hueBase + hueSway
+        u.hue -= floor(u.hue)
+
+        clock += dt * Double(1 - 0.3 * u.calm + 0.15 * u.tension)
+        u.time = Float(clock)
         u.dt = fdt
         u.fade = min(1, Float((now - start) / 2.0))
+        if u.melt < 1 && now - start > 0.5 { u.melt = min(1, u.melt + fdt / 9 * (1 + 1.5 * u.beat)) }
+    }
+
+    /// Builds, drops and section changes, as heard by `Structure`.
+    private func onStructure(_ e: Structure.Event, _ now: Double) {
+        let elapsed = now - cur.start, due = cur.duration * pace
+        let free = forced == nil && inc == nil && cur.duration.isFinite
+        switch e {
+        case .drop(let strength):
+            onEvent?(String(format: "drop %.2f", strength))
+            guard followStructure else { return }
+            u.release = max(u.release, strength)
+            u.flash = max(u.flash, 0.35 * strength)
+            onDrop(&cur, now)
+            if inc != nil { onDrop(&inc!, now) }
+            if free && elapsed >= due * 0.5 { beginTransition(now, to: nextChapter(), fade: 2.5) }
+        case .boundary(let strength):
+            onEvent?(String(format: "section boundary %.1fσ", strength))
+            guard followStructure else { return }
+            if free && elapsed >= due * 0.75 { beginTransition(now, to: nextChapter()) }
+        case .newSong:
+            onEvent?("new song")
+            guard followStructure else { return }
+            if free && elapsed >= due * 0.4 { beginTransition(now, to: nextChapter(), fade: 6) }
+        }
+    }
+
+    /// The drop turns the mirrors (or the pattern) even when the chapter stays.
+    private func onDrop(_ c: inout Chapter, _ now: Double) {
+        switch c.kind {
+        case .smoke: nextSection(&c, now)
+        case .feedback, .void, .phosphenes: c.segIdx = (c.segIdx + 1) % segOptions.count; c.dir = -c.dir
+        case .rail, .trinity: c.hueOff += 0.15
+        default: break
+        }
     }
 
     var paramsA: SceneParams { cur.params }
@@ -532,6 +636,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     let gpu: GPU
     let conductor: Conductor
     let mirror: Bool
+    /// This screen as it looked just before the show started (melts away over the first seconds; GPU memory only).
+    var desktop: MTLTexture?
     private var texA: MTLTexture?
     private var texB: MTLTexture?
     private(set) var frames = 0
@@ -562,6 +668,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let a = texA, let b = texB else { return }
         var u = conductor.u
         u.resX = Float(target.width); u.resY = Float(target.height); u.mirror = mirror ? 1 : 0
+        if u.melt >= 1 { desktop = nil }                 // done melting: let the image go
+        if desktop == nil { u.melt = 1 }
+        let desk = desktop ?? gpu.blank
         var spec = conductor.spectrum
         var pA = conductor.paramsA, pB = conductor.paramsB
         var bursts = conductor.bursts
@@ -579,6 +688,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             e.setFragmentBytes(&pB, length: MemoryLayout<SceneParams>.stride, index: 3)
             e.setFragmentBytes(&bursts, length: bursts.count * MemoryLayout<SIMD4<Float>>.stride, index: 4)
             e.setFragmentTexture(input, index: 0)
+            e.setFragmentTexture(desk, index: 1)
             e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             e.endEncoding()
         }
@@ -602,8 +712,10 @@ final class Renderer: NSObject, MTKViewDelegate {
 // MARK: - Offscreen snapshot / benchmark (no window, no permissions)
 //
 //   --snapshot DIR [--silent] [--size WxH] [--discrete]
-//   -visual journey|smoke|stargate  -pace P  -seconds S  -shots N
-//   -chapter 0..4 (hold one: smoke, corridor, cosmos, landscape, alignment)  -orient 0|1  -jewels 1  -tex N  -plate N
+//   -visual tour|journey|smoke|...  -pace P  -seconds S  -shots N  -from S (first shot time)
+//   -chapter 0..9 (hold one)  -orient 0|1  -jewels 1  -tex N  -plate N  -chapterSeconds S
+//   -follow 0 (ignore song structure)  -keyColour 0 (free colour drift)  -mono 1 (fold the demo to mono)
+//   -desktopTest 1 (open on a synthetic desktop and melt it)
 
 func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, silent: Bool = false) -> Int32 {
     do {
@@ -613,6 +725,14 @@ func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, sil
         let d = UserDefaults.standard
         let conductor = Conductor()
         conductor.visual = d.string(forKey: "visual") ?? "journey"
+        if d.object(forKey: "follow") != nil { conductor.followStructure = d.bool(forKey: "follow") }
+        if d.object(forKey: "keyColour") != nil { conductor.keyColour = d.bool(forKey: "keyColour") }
+        var simTime = 0.0
+        conductor.onEvent = { msg in
+            let song = DemoSynth.describe(simTime)
+            print(String(format: "  [%6.1fs] %@   (demo: %@, %@ %@)", simTime, msg, song.section,
+                         Harmony.names[song.tonic], song.minor ? "minor" : "major"))
+        }
         if d.object(forKey: "pace") != nil { conductor.pace = d.double(forKey: "pace") }
         if d.object(forKey: "chapter") != nil, let kind = ChapterKind(rawValue: d.integer(forKey: "chapter")) {
             var c: Chapter
@@ -631,27 +751,42 @@ func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, sil
             if d.object(forKey: "tex") != nil { c.tex = d.integer(forKey: "tex") }
             if d.object(forKey: "plate") != nil { c.plate = d.integer(forKey: "plate") }
             if c.jewels { c.jewelLevel = 1 }
+            c.travel = 100; c.hueOff = 0; c.segIdx = 0; c.dir = 1               // repeatable, for A/B comparisons
             conductor.forced = c
         }
         let seconds = d.integer(forKey: "seconds") > 0 ? d.integer(forKey: "seconds") : 16
         let shotCount = d.integer(forKey: "shots") > 0 ? d.integer(forKey: "shots") : 6
-        conductor.reset(now: 0)
+        conductor.onChapterChange = { name in
+            print(String(format: "  [%6.1fs] >> chapter %@   (demo: %@)", simTime, name, DemoSynth.describe(simTime).section))
+        }
+        conductor.structure.debug = d.bool(forKey: "debugStructure")
+        let melt = d.bool(forKey: "desktopTest")
+        conductor.reset(now: 0, melt: melt)
+        if d.object(forKey: "hue") != nil { conductor.setHue(Float(d.double(forKey: "hue"))) }
         let renderer = Renderer(gpu: gpu, conductor: conductor, mirror: false)
+        if melt { renderer.desktop = syntheticDesktop(gpu.device, width: width, height: height) }
+        let mono = d.bool(forKey: "mono")
         let synth = DemoSynth()
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
         td.usage = [.renderTarget]
         td.storageMode = .managed
         let target = gpu.device.makeTexture(descriptor: td)!
         let total = seconds * 60
-        let firstShot = min(120, total - 1)
+        let firstShot = d.object(forKey: "from") != nil ? min(Int(d.double(forKey: "from") * 60), total - 1) : min(120, total - 1)
         var shots = Set<Int>()
         for k in 0..<shotCount { shots.insert(firstShot + (total - 1 - firstShot) * k / max(1, shotCount - 1)) }
         var gpuMs: [Double] = []
         let lock = NSLock()
         for i in 0..<total {
+            simTime = Double(i) / 60
             if !silent {
-                let s = synth.render(800)
-                s.withUnsafeBufferPointer { conductor.ring.push($0.baseAddress!, count: s.count, sampleRate: synth.sr) }
+                var s = synth.render(800)
+                if mono { for k in 0..<s.l.count { let m = (s.l[k] + s.r[k]) * 0.5; s.l[k] = m; s.r[k] = m } }
+                s.l.withUnsafeBufferPointer { l in
+                    s.r.withUnsafeBufferPointer { r in
+                        conductor.ring.push(left: l.baseAddress!, right: r.baseAddress!, count: s.l.count, sampleRate: synth.sr)
+                    }
+                }
             }
             conductor.update(now: Double(i) / 60)
             let cmd = gpu.queue.makeCommandBuffer()!
@@ -667,9 +802,15 @@ func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, sil
             if shots.contains(i) {
                 let path = "\(dir)/frame_\(String(format: "%05d", i)).png"
                 savePNG(target, path: path)
+                let u = conductor.u
                 print(String(format: "%@  t=%.1fs  %@ p=%.2f%@", path, Double(i) / 60, conductor.chapterName as NSString,
                              conductor.cur.progress,
                              conductor.inc.map { " -> \($0.name) (\(Int(conductor.u.mix * 100))%)" } ?? ""))
+                print(String(format: "      %@ T=%.2f calm=%.2f rel=%.2f | key %@ %.2f chord %@ hue=%.2f | pan %.2f/%.2f/%.2f w=%.2f | melt %.2f",
+                             conductor.structure.section.rawValue, u.tension, u.calm, u.release,
+                             conductor.harmony.keyName, u.keyConf, conductor.harmony.chordName, u.hue,
+                             u.panB, u.panM, u.panH, u.width, u.melt))
+                if conductor.structure.debug { print("      " + conductor.structure.debugLine) }
             }
         }
         let steady = gpuMs.dropFirst(30).sorted()
@@ -680,6 +821,51 @@ func runSnapshot(dir: String, width: Int, height: Int, preferDiscrete: Bool, sil
         print("snapshot failed: \(error)")
         return 1
     }
+}
+
+/// A stand-in desktop for tests (never a real screen capture): wallpaper, menu bar, a few windows, a dock.
+private func syntheticDesktop(_ device: MTLDevice, width w: Int, height h: Int) -> MTLTexture? {
+    guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    else { return nil }
+    let W = CGFloat(w), H = CGFloat(h)
+    let grad = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                          colors: [CGColor(red: 0.10, green: 0.18, blue: 0.45, alpha: 1),
+                                   CGColor(red: 0.55, green: 0.25, blue: 0.55, alpha: 1),
+                                   CGColor(red: 0.95, green: 0.55, blue: 0.35, alpha: 1)] as CFArray,
+                          locations: [0, 0.6, 1])!
+    ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: H), end: CGPoint(x: W, y: 0), options: [])
+    ctx.setFillColor(CGColor(gray: 0.92, alpha: 0.9)); ctx.fill(CGRect(x: 0, y: H - H * 0.03, width: W, height: H * 0.03))
+    let wins: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [(0.06, 0.18, 0.46, 0.62), (0.40, 0.30, 0.50, 0.55), (0.62, 0.08, 0.32, 0.40)]
+    for (x, y, ww, hh) in wins {
+        let r = CGRect(x: x * W, y: y * H, width: ww * W, height: hh * H)
+        ctx.setFillColor(CGColor(gray: 0.98, alpha: 1)); ctx.addPath(CGPath(roundedRect: r, cornerWidth: 10, cornerHeight: 10, transform: nil)); ctx.fillPath()
+        ctx.setFillColor(CGColor(gray: 0.86, alpha: 1)); ctx.fill(CGRect(x: r.minX, y: r.maxY - 28, width: r.width, height: 28))
+        for (k, c) in [(0, CGColor(red: 1, green: 0.37, blue: 0.34, alpha: 1)), (1, CGColor(red: 1, green: 0.74, blue: 0.18, alpha: 1)),
+                       (2, CGColor(red: 0.16, green: 0.79, blue: 0.25, alpha: 1))] {
+            ctx.setFillColor(c); ctx.fillEllipse(in: CGRect(x: r.minX + 12 + CGFloat(k) * 20, y: r.maxY - 20, width: 12, height: 12))
+        }
+        var ly = r.maxY - 50
+        var k = 0
+        while ly > r.minY + 16 {
+            ctx.setFillColor(CGColor(gray: 0.35, alpha: 1))
+            ctx.fill(CGRect(x: r.minX + 18, y: ly, width: (r.width - 36) * CGFloat([0.9, 0.7, 0.8, 0.45, 0.85][k % 5]), height: 7))
+            ly -= 18; k += 1
+        }
+    }
+    ctx.setFillColor(CGColor(gray: 1, alpha: 0.35))
+    ctx.addPath(CGPath(roundedRect: CGRect(x: W * 0.3, y: 6, width: W * 0.4, height: H * 0.07), cornerWidth: 14, cornerHeight: 14, transform: nil)); ctx.fillPath()
+    for k in 0..<9 {
+        ctx.setFillColor(CGColor(red: CGFloat(k % 3) * 0.4 + 0.1, green: CGFloat(k % 4) * 0.25 + 0.2, blue: 0.9 - CGFloat(k) * 0.08, alpha: 1))
+        ctx.fill(CGRect(x: W * 0.315 + CGFloat(k) * W * 0.042, y: 12, width: H * 0.05, height: H * 0.05))
+    }
+    guard let img = ctx.makeImage() else { return nil }
+    return try? MTKTextureLoader(device: device).newTexture(cgImage: img, options: [
+        .SRGB: false,
+        .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+        .textureStorageMode: NSNumber(value: MTLStorageMode.private.rawValue),
+    ])
 }
 
 private func savePNG(_ tex: MTLTexture, path: String) {

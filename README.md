@@ -26,6 +26,17 @@ Safety: every flash is beat-locked (about 2 Hz at most) and moderate. Nothing st
 
 Chapters run 1½ to 2½ minutes (menu → Pacing), evolve slowly inside (artwork, terrain and colour plates blend over 5 to 7 seconds), and change on a kick with a 10-second crossfade. One full Journey is about 15 minutes.
 
+**Listening** (details, research and sources in [PLAN.md](PLAN.md)):
+
+| | what it hears | what you see |
+|---|---|---|
+| Song structure | breakdowns (the bass drops away), builds (risers, snare rolls, rising level), the drop (the bass slams back on a kick), and section changes in any genre (a running novelty measure of harmony and timbre) | builds pull everything inward, drain the colour and close the vignette; the drop floods the colour back with a bloom (one pulse) and turns the mirrors. Chapter changes prefer drops (fast 2½ s crossfade) and section boundaries, and wait for a build to finish. Breakdowns slow time to 70 % and lengthen the crossfade |
+| Colour from harmony | the key (Krumhansl–Schmuckler on a chromagram) and the chords (triad templates) | the key sets the palette's base hue on Scriabin's circle of fifths (C red, G orange, D yellow …); chords sway it; clearly minor keys cool the shadows. Without a clear key, the colour drifts as before |
+| Stereo | left and right separately: pan per band, stereo width | Smoke's rays and silver, Star Gate's walls and Rail's lanes each hear their own side; trails drift toward where the sound is; wide mixes spread the colour fringes. Mono input looks exactly as before |
+| Desktop melt | | each session opens on your own desktop, which drips, swirls and dissolves into the visuals over about 9 seconds (kicks knock it apart faster). The still is taken just before the show and lives only in GPU memory; it's never saved |
+
+All three behaviours can be switched off in the menu; with them off the app behaves exactly as before.
+
 **Feedback operators.** These ideas come from [Hydra](https://hydra.ojack.xyz) and are reimplemented in `Shaders.metal`, available to any chapter: the last frame modulates its own lookup (`modAmt`), rotates it by colour (`modRot`), zooms it by brightness (`modScale`), or pushes it along colour-channel differences (`modHue`). On top of that come a compounding hue rotation (`colorama`), posterisation and a `diff` combine.
 
 It's a menu-bar app (✨ icon), not a `.saver` bundle, because macOS screen savers can't reliably get audio input. It watches HID idle time and takes over every screen at `.screenSaver` level. Any input dismisses it.
@@ -40,7 +51,7 @@ It's a menu-bar app (✨ icon), not a `.saver` bundle, because macOS screen save
 ## Audio
 - **System audio** (default): reacts to whatever the Mac plays, even on headphones. Needs **Screen Recording** permission (ScreenCaptureKit; only audio is used). Grant it, then use menu → Restart.
 - **Microphone**: reacts to the room. Needs Microphone permission.
-- **Demo Beat**: a silent built-in groove, for previews.
+- **Demo Beat**: a silent built-in stereo "song" for previews: groove, breakdown, build, drop, then a new key.
 
 ## Settings (menu bar, or `defaults write com.user.smokemirrors <key> <value>`)
 | key | default | |
@@ -56,10 +67,14 @@ It's a menu-bar app (✨ icon), not a `.saver` bundle, because macOS screen save
 | sceneBeats | 16 | Smoke & Mirrors: beats between mirror-count changes |
 | visual | tour | tour, journey, part8, void, phosphenes, rail, smoke, stargate (menu: Visual) |
 | pace | 1.0 | chapter length multiplier: 1.5 unhurried, 1 normal, 0.6 brisk (menu: Pacing) |
+| followStructure | true | builds, drops and section changes steer chapters and colour |
+| keyColour | true | the key and chords steer the palette |
+| meltDesktop | true | open on the desktop and melt it (needs the Screen Recording permission already used for audio) |
 
 ## Hacking
 - Edit visuals without rebuilding: copy `Sources/Shaders.metal` to `~/Library/Application Support/SmokeMirrors/Shaders.metal`; it's loaded instead on next start.
 - Offscreen render + GPU benchmark (no window, no permissions): `build/SmokeMirrors.app/Contents/MacOS/SmokeMirrors --snapshot DIR [--size 1536x960] [--silent] [--discrete]`. Add `-chapter 0..9` (smoke, star gate, cloud tank, landscapes, alignment, feedback, trinity, void, phosphenes, rail; add `-chapterSeconds N` to compress a staged one) with `-orient 1 -tex N -plate N -jewels 1` to hold one look, or `-visual journey -pace 0.12 -seconds 200 -shots 20` to fast-forward the whole Journey
+- Listening tests: snapshot runs print what was heard (`key D major`, `chord Bm`, `drop 0.92`, `section boundary 3.1σ`) next to where the demo song really is. `-follow 0`, `-keyColour 0` and `-mono 1` switch the new behaviours off for A/B comparisons, `-hue H` pins the starting colour, `-debugStructure 1` prints the detector's envelopes, and `-desktopTest 1` opens on a synthetic desktop (tests never capture the real screen)
 - Live preview: `.../SmokeMirrors -audioSource demo --trip --preview-seconds 20`
 - Log: `~/Library/Logs/SmokeMirrors.log`
 - Signing: `./make-signing-identity.sh` (one time) creates a local certificate so rebuilds keep the same identity and macOS keeps the permissions. Without it, builds are ad-hoc signed, and macOS asks again after every rebuild.

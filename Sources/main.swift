@@ -22,6 +22,9 @@ enum Config {
             "sceneBeats": 16,                 // beats between mirror-count changes
             "visual": "tour",                 // tour | journey | part8 | void | phosphenes | rail | smoke | stargate
             "pace": 1.0,                      // chapter lengths: 1.5 unhurried, 1 normal, 0.6 brisk
+            "followStructure": true,          // builds, drops and section changes steer the chapters
+            "keyColour": true,                // the music's key and chords steer the palette
+            "meltDesktop": true,              // open on the desktop and melt it (uses Screen Recording permission)
         ])
     }
     static var idleSeconds: Double { d.double(forKey: "idleMinutes") * 60 }
@@ -37,6 +40,9 @@ enum Config {
         return v == "alternate" ? "journey" : v
     }
     static var pace: Double { min(max(d.double(forKey: "pace"), 0.3), 3.0) }
+    static var followStructure: Bool { d.bool(forKey: "followStructure") }
+    static var keyColour: Bool { d.bool(forKey: "keyColour") }
+    static var meltDesktop: Bool { d.bool(forKey: "meltDesktop") }
 }
 
 // MARK: - System helpers
@@ -88,6 +94,7 @@ final class Saver {
     private var lastMusic: Double = 0
     private(set) var shownAt: Double = 0
     private(set) var audioStatus = "off"
+    private(set) var isPreparing = false
     var isShowing: Bool { !windows.isEmpty }
 
     func prepareGPU() {
@@ -96,20 +103,43 @@ final class Saver {
         catch { NSLog("SmokeMirrors: GPU/shader setup failed: \(error)") }
     }
 
-    func show(trip: Bool = false) {
-        guard !isShowing else { return }
+    /// Takes a still of each screen first (to melt), then puts the show up and calls `ready`.
+    func show(trip: Bool = false, melt: Bool = true, ready: (() -> Void)? = nil) {
+        guard !isShowing, !isPreparing else { return }
         prepareGPU()
         guard let gpu else { return }
+        guard melt && Config.meltDesktop && CGPreflightScreenCaptureAccess() else {
+            present(trip: trip, gpu: gpu, desktops: [:]); ready?(); return
+        }
+        isPreparing = true
+        let token = session
+        let idle0 = Sys.idleSeconds()
+        DesktopGrab.capture(screens: NSScreen.screens, scale: Config.renderScale, device: gpu.device, timeout: 1.2) {
+            [weak self] desktops in
+            guard let self else { return }
+            self.isPreparing = false
+            guard self.session == token else { return }                       // cancelled meanwhile
+            if !trip && Sys.idleSeconds() + 0.05 < idle0 { return }           // they came back while we looked
+            self.present(trip: trip, gpu: gpu, desktops: desktops)
+            ready?()
+        }
+    }
+
+    private func present(trip: Bool, gpu: GPU, desktops: [CGDirectDisplayID: MTLTexture]) {
         self.trip = trip
         session += 1
         conductor.sectionBeats = Config.sceneBeats
         conductor.visual = Config.visual
         conductor.pace = Config.pace
+        conductor.followStructure = Config.followStructure
+        conductor.keyColour = Config.keyColour
         conductor.onChapterChange = { [weak self] name in self?.flashHUD(name) }
+        conductor.onEvent = { msg in if !msg.hasPrefix("chord") { NSLog("SmokeMirrors: heard %@", msg) } }
         shownAt = CACurrentMediaTime()
         lastMusic = shownAt
         prevApp = NSWorkspace.shared.frontmostApplication
-        conductor.reset(now: shownAt)
+        conductor.reset(now: shownAt, melt: !desktops.isEmpty)
+        if !desktops.isEmpty { NSLog("SmokeMirrors: opening on the desktop (%d screen(s))", desktops.count) }
 
         for (i, screen) in NSScreen.screens.enumerated() {
             let w = SaverWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -129,6 +159,7 @@ final class Saver {
             view.drawableSize = CGSize(width: (screen.frame.width * s).rounded(), height: (screen.frame.height * s).rounded())
             view.preferredFramesPerSecond = Config.maxFPS
             let r = Renderer(gpu: gpu, conductor: conductor, mirror: Config.mirrorSecondary && i % 2 == 1)
+            if let id = screen.displayID { r.desktop = desktops[id] }
             view.delegate = r
             w.contentView = view
             if i == 0 && trip {
@@ -169,6 +200,7 @@ final class Saver {
     }
 
     func hide() {
+        if isPreparing { session += 1; isPreparing = false }       // a start that hasn't shown yet: cancel it
         guard isShowing else { return }
         session += 1
         let secs = CACurrentMediaTime() - shownAt
@@ -196,7 +228,7 @@ final class Saver {
         prevApp = nil
     }
 
-    func rebuild() { if isShowing { hide(); show() } }
+    func rebuild() { if isShowing { let t = trip; hide(); show(trip: t, melt: false) } }
 
     private func hideCursor() {
         guard !cursorHidden else { return }
@@ -318,7 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func idleTick() {
-        guard !saver.isShowing else { return }
+        guard !saver.isShowing && !saver.isPreparing else { return }
         let threshold = Config.idleSeconds
         let idle = Sys.idleSeconds()
         if threshold <= 0 || idle < threshold { armed = true; return }
@@ -326,12 +358,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func start(trip: Bool = false) {
-        guard !saver.isShowing else { return }
-        saver.show(trip: trip)
-        guard saver.isShowing else { return }
-        lastIdle = Sys.idleSeconds()
-        exitTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.exitTick() }
-        maintTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.saver.maintenance() }
+        guard !saver.isShowing && !saver.isPreparing else { return }
+        saver.show(trip: trip) { [weak self] in
+            guard let self, self.saver.isShowing else { return }
+            self.lastIdle = Sys.idleSeconds()
+            self.exitTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.exitTick() }
+            self.maintTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.saver.maintenance() }
+        }
     }
 
     func stop() {
@@ -461,6 +494,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lenItem.submenu = lenMenu
         menu.addItem(lenItem)
 
+        menu.addItem(.separator())
+        _ = add(menu, "Follow Song Structure (builds & drops)", #selector(toggleStructure), on: Config.followStructure)
+        _ = add(menu, "Colour Follows the Music's Key", #selector(toggleKeyColour), on: Config.keyColour)
+        _ = add(menu, "Start by Melting the Desktop", #selector(toggleMelt), on: Config.meltDesktop)
+        menu.addItem(.separator())
         _ = add(menu, "Keep Display Awake While Music Plays", #selector(toggleKeepAwake), on: Config.keepAwake)
         _ = add(menu, "Mirror Secondary Screens", #selector(toggleMirror), on: Config.mirrorSecondary)
         menu.addItem(.separator())
@@ -494,6 +532,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Config.d.set(s.representedObject as? String ?? "auto", forKey: "audioSource")
         requestPermissionIfNeeded()
     }
+    @objc func toggleStructure() { Config.d.set(!Config.followStructure, forKey: "followStructure") }
+    @objc func toggleKeyColour() { Config.d.set(!Config.keyColour, forKey: "keyColour") }
+    @objc func toggleMelt() { Config.d.set(!Config.meltDesktop, forKey: "meltDesktop") }
     @objc func toggleKeepAwake() { Config.d.set(!Config.keepAwake, forKey: "keepAwakeWithMusic") }
     @objc func toggleMirror() { Config.d.set(!Config.mirrorSecondary, forKey: "mirrorSecondaryScreens") }
     @objc func grantScreen() {

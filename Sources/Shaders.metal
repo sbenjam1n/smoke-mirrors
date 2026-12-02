@@ -17,6 +17,11 @@
 //   9 Rail              an original rhythm-runner (after Thumper's mood): chrome track, hoops, kick bars, void
 // Flashes stay at beat rate (~2 Hz) and moderate: nothing strobes in the photosensitive range.
 //
+// Listening (see PLAN.md): u.tension rises through a build (inward pull, colour drains, vignette tightens) and
+// u.release pulses once on the drop (colour floods back, bloom). u.calm slows time in breakdowns (on the CPU).
+// u.hue follows the key around the circle of fifths. spec[64 + i] is band i's stereo pan, so the left of the
+// screen can hear the left channel. u.melt < 1: the session opened on the desktop (texture 1), now melting.
+//
 // Feedback operators (any chapter can dial them in; ideas from Hydra's modulate / modulateRotate /
 // modulateScale / modulateHue / colorama / posterize / diff, reimplemented here):
 //   modAmt   offset each pixel's lookup by last frame's colour (crawl, melt)
@@ -38,6 +43,9 @@ struct U {
     float bass, mid, high, level;
     float beat, sinceBeat, flash, hue;
     float fade, mirror, present, mix;
+    float tension, release, calm, width;
+    float panB, panM, panH, minor;
+    float melt, keyConf, pad0, pad1;
 };
 
 struct SceneP {
@@ -110,6 +118,12 @@ static inline float2 rot2(float2 v, float a) {
 
 static inline float luma(float3 c) { return dot(c, float3(0.3, 0.59, 0.11)); }
 
+// Band i as heard on one side of the screen (lr: -1 left ... 1 right). A centred sound reads the same on both
+// sides, so mono input looks exactly as before.
+// A hard-panned sound dims on the far side and stands out a little on its own side.
+static inline float sideAmt(float v, float pan, float lr) { return v * clamp(1.0 + 1.3 * pan * lr, 0.0, 1.3); }
+static inline float specSide(constant float *spec, int i, float lr) { return sideAmt(spec[i], spec[64 + i], lr); }
+
 static inline float3 rgb2hsv(float3 c) {
     float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
     float4 p = c.g < c.b ? float4(c.bg, K.wz) : float4(c.gb, K.xy);
@@ -171,7 +185,8 @@ static float3 smokeEmission(float2 p, constant U &u, constant SceneP &s, constan
     float bf = fract(k.fi * NB);
     float si = (bi + 0.5) / NB * 63.0;
     int i0 = int(si);
-    float sv = mix(spec[i0], spec[min(i0 + 1, 63)], si - float(i0));
+    float lr = clamp(p.x * 4.0, -1.0, 1.0);
+    float sv = mix(specSide(spec, i0, lr), specSide(spec, min(i0 + 1, 63), lr), si - float(i0));
     float R0 = ringR0(u);
     float L = 0.012 + 0.36 * sv * (0.6 + 0.4 * u.level);
     float barMask = smoothstep(0.08, 0.22, bf) * smoothstep(0.92, 0.78, bf);
@@ -185,13 +200,14 @@ static float3 smokeEmission(float2 p, constant U &u, constant SceneP &s, constan
     float h = hash21(floor(g) + 11.0);
     float tw = fract(h * 13.7 + t * (0.4 + h));
     float spk = step(0.9, h) * exp(-dot(gf, gf) * 40.0) * pow(sin(tw * M_PI_F), 12.0);
-    emiss += kSilver * spk * (0.05 + 1.4 * u.high) * smoothstep(R0 + 0.02, R0 + 0.2, r);
+    emiss += kSilver * spk * (0.05 + 1.4 * sideAmt(u.high, u.panH, lr)) * smoothstep(R0 + 0.02, R0 + 0.2, r);
     return emiss;
 }
 
 static float3 smokeComposite(float2 p, float3 trailsAndBloom, constant U &u, constant SceneP &s) {
     float r = length(p);
     float t = u.time;
+    float hiSide = sideAmt(u.high, u.panH, clamp(p.x * 3.0, -1.0, 1.0));   // hats panned right silver the right
     Kal k = kaleido(p, s.segments, s.rot);
     float3 accent = accentColor(u.hue);
     float2 sp = k.kp * 2.2;
@@ -203,7 +219,7 @@ static float3 smokeComposite(float2 p, float3 trailsAndBloom, constant U &u, con
     float tendril = pow(saturate(1.0 - abs(f * 2.0 - 1.0) * 1.6), 6.0);
     float light = exp(-r * 2.4) * (0.6 + 1.4 * u.bass + 1.0 * u.beat);
     float3 smokeTint = mix(kSmoke, kCherry * 1.4, saturate(light * 0.9));
-    smokeTint = mix(smokeTint, kSilver, smoothstep(0.7, 0.95, f) * u.high);
+    smokeTint = mix(smokeTint, kSilver, smoothstep(0.7, 0.95, f) * hiSide);
     float3 smoke = smokeTint * (0.18 * body + 0.55 * tendril) * (0.22 + 0.9 * light + 0.35 * u.level);
     smoke *= smoothstep(1.4, 0.12, r);
     float R0 = ringR0(u);
@@ -215,7 +231,7 @@ static float3 smokeComposite(float2 p, float3 trailsAndBloom, constant U &u, con
     float sw = (exp(-sd * 180.0) + 0.25 * exp(-sd * 25.0)) * exp(-u.sinceBeat * 3.2);
     col += mix(accent, kSilver, 0.35) * sw * 0.9;
     float seamD = r * (0.5 * k.seg - k.ka);
-    col += kSilver * exp(-seamD * 700.0) * (0.02 + 0.10 * u.high) * smoothstep(R0, R0 + 0.2, r);
+    col += kSilver * exp(-seamD * 700.0) * (0.02 + 0.10 * hiSide) * smoothstep(R0, R0 + 0.2, r);
     col += accent * u.flash * 0.18 * smoothstep(1.1, 0.0, r);
     return col;
 }
@@ -247,20 +263,20 @@ static inline float2 slitSpace(float2 p, float orient) { return orient > 0.5 ? f
 
 // The artwork pulled past the slit. Types follow the film's sources:
 // 0 light lanes, 1 op art, 2 printed circuits, 3 moire, 4 architecture, 5 landscape walls.
-static float3 corridorArt(int type, float x, float zz, float side, constant U &u, constant SceneP &s,
+static float3 corridorArt(int type, float x, float zz, float side, float lr, constant U &u, constant SceneP &s,
                           constant float *spec) {
     float hue = u.hue + s.hueOff;
-    float sv = spec[int(min(abs(x) / 4.5, 1.0) * 63.0)];
+    float sv = specSide(spec, int(min(abs(x) / 4.5, 1.0) * 63.0), lr);
     switch (type % 6) {
     case 0: {
         float lx = x * 9.0;
         float li = floor(lx), lf = lx - li;
-        float svl = spec[int(min(abs(li + 0.5) / 40.0, 1.0) * 63.0)];
+        float svl = specSide(spec, int(min(abs(li + 0.5) / 40.0, 1.0) * 63.0), lr);
         float streak = smoothstep(0.45, 0.95, vnoise(float2(li * 3.7 + side * 9.1, zz * 0.5)));
         float core = exp(-abs(lf - 0.5) * 9.0);
         float fil = pow(vnoise(float2(x * 40.0, zz * 0.15)), 6.0);
         float3 tint = sgPal(li * 0.031 + zz * 0.01 + hue + side * 0.3);
-        return tint * (core * streak * (0.2 + 1.8 * svl) + fil * (0.3 + 1.5 * u.high))
+        return tint * (core * streak * (0.2 + 1.8 * svl) + fil * (0.3 + 1.5 * sideAmt(u.high, u.panH, lr)))
              + sgPal(hue + side * 0.3 + 0.5) * 0.025;
     }
     case 1: {
@@ -313,8 +329,9 @@ static float3 corridor(float2 p, constant U &u, constant SceneP &s, constant flo
     float z = 0.5 / max(a, 0.002);
     float x = q.x * z;
     float zz = z + s.travel;
-    float3 c = corridorArt(int(s.texA + 0.5), x, zz, side, u, s, spec);
-    if (s.texMix > 0.001) c = mix(c, corridorArt(int(s.texB + 0.5), x, zz, side, u, s, spec), s.texMix);
+    float lr = clamp(p.x * 6.0, -1.0, 1.0);                     // each wall hears its own side
+    float3 c = corridorArt(int(s.texA + 0.5), x, zz, side, lr, u, s, spec);
+    if (s.texMix > 0.001) c = mix(c, corridorArt(int(s.texB + 0.5), x, zz, side, lr, u, s, spec), s.texMix);
     float3 avg = sgPal(u.hue + s.hueOff + side * 0.3) * 0.06;
     c = mix(avg, c, smoothstep(45.0, 10.0, z));                 // melt far detail instead of aliasing
     float zr = 1.0 + 40.0 * exp(-u.sinceBeat * 2.2);            // each kick: a gate of light rushes past
@@ -730,7 +747,7 @@ static float3 rail(float2 p, constant U &u, constant SceneP &s, constant float *
         float seam = smoothstep(0.44, 0.5, abs(fract(zz * 0.5) - 0.5));
         float lanes = smoothstep(0.035, 0.0, abs(abs(x) - W / 3.0)) + smoothstep(0.02, 0.0, abs(x));
         float sheen = pow(0.5 + 0.5 * sin(x * 2.0 + zz * 0.03), 6.0);
-        float sv = spec[int(min(abs(x) / W, 1.0) * 40.0)];
+        float sv = specSide(spec, int(min(abs(x) / W, 1.0) * 40.0), clamp(x * 4.0, -1.0, 1.0));
         float3 surf = float3(0.02, 0.02, 0.03) + float3(0.5, 0.52, 0.6) * sheen * 0.12
                     + accent * seam * (0.15 + 0.8 * u.bass) + (sgPal(hue + 0.3) + 0.2) * lanes * (0.15 + 0.9 * sv);
         float rails = exp(-abs(edge) * 60.0 / (1.0 + z * 0.15)) * (0.8 + 1.2 * u.beat);
@@ -746,6 +763,32 @@ static float3 rail(float2 p, constant U &u, constant SceneP &s, constant float *
         col += (sgPal(hue + float(i) * 0.12) + 0.2) * exp(-d * 260.0 * zg / (zg + 4.0)) * exp(-zg * 0.04) * (0.6 + 1.0 * u.beat);
     }
     return col;
+}
+
+// ================================================================ the desktop, melting
+
+// The screen as it was when the show began: columns drip at their own pace (bright pixels faster), the
+// whole sheet swirls, splits into colour fringes and dissolves in patches into the scene beneath.
+static float3 meltDesktop(float2 uv, float3 scene, constant U &u, texture2d<float> desk, thread float &w) {
+    constexpr sampler zs(address::clamp_to_zero, filter::linear);
+    float m = u.melt;
+    float e = m * m;
+    float aspect = u.resX / u.resY;
+    float colN = fbm(float2(uv.x * 9.0, 3.7), 3);
+    float l0 = luma(desk.sample(zs, uv).rgb);
+    float drip = e * (0.15 + 0.85 * colN) * (0.6 + 0.8 * l0) * 0.9;
+    float2 c = (uv - 0.5) * float2(aspect, 1.0);
+    c = rot2(c, e * (1.8 * (fbm(c * 2.0 + 5.0, 2) - 0.5) + 0.3 * u.bass));
+    float2 suv = c / float2(aspect, 1.0) + 0.5;
+    suv.y -= drip;
+    suv += (float2(vnoise(uv * 24.0 + u.time * 0.7), vnoise(uv * 24.0 + 7.0 - u.time * 0.7)) - 0.5) * 0.03 * e;
+    float split = 0.014 * e;
+    float3 dk = float3(desk.sample(zs, suv + float2(split, 0.0)).r, desk.sample(zs, suv).g,
+                       desk.sample(zs, suv - float2(split, 0.0)).b);
+    dk = mix(dk, dk * (scene * 2.2 + 0.15), smoothstep(0.15, 0.75, m));      // pulled toward the scene's colours
+    float n = fbm(uv * float2(5.0, 3.0) + 2.0, 3);
+    w = smoothstep(m * 1.3 - 0.25, m * 1.3 - 0.05, n) * (1.0 - smoothstep(0.85, 1.0, m));
+    return dk;
 }
 
 // ================================================================ dispatch
@@ -804,7 +847,8 @@ fragment float4 fscene(VOut in [[stage_in]],
                        constant SceneP &A [[buffer(2)]],
                        constant SceneP &B [[buffer(3)]],
                        constant float4 *bursts [[buffer(4)]],
-                       texture2d<float> prev [[texture(0)]]) {
+                       texture2d<float> prev [[texture(0)]],
+                       texture2d<float> desk [[texture(1)]]) {
     constexpr sampler ls(address::clamp_to_zero, filter::linear);
     float aspect = u.resX / u.resY;
     float2 p = screenP(in.uv, u);
@@ -819,7 +863,9 @@ fragment float4 fscene(VOut in [[stage_in]],
     float mScale = mix(A.modScale, B.modScale, m), mHue = mix(A.modHue, B.modHue, m);
     float rama = mix(A.colorama, B.colorama, m);
     float bins = max(A.posterize, B.posterize), postAmt = mix(A.postAmt, B.postAmt, m);   // fixed bins, fading strength
-    float2 q = rot2(p * zoom, fbRot);
+    float k60 = u.dt * 60.0;
+    float2 q = rot2(p * zoom * (1.0 - 0.004 * u.tension * k60), fbRot);   // a build pulls everything inward
+    q.x -= u.panM * 0.0012 * k60;                                          // trails drift toward the sound
     if (mAmt + abs(mRot) + mScale + mHue > 0.0) {
         float3 m0 = prev.sample(ls, in.uv).rgb;                  // last frame modulates its own lookup
         if (mScale > 0.0) q *= 1.0 / (1.0 + mScale * (luma(m0) - 0.3));
@@ -849,7 +895,13 @@ fragment float4 fscene(VOut in [[stage_in]],
     float3 a = fb, b = fb;
     if (m < 0.999) a = sceneFeed(A, fb, p, u, spec, bursts);
     if (m > 0.001) b = sceneFeed(B, fb, p, u, spec, bursts);
-    return float4(min(mix(a, b, m), float3(6.0)), 1.0);
+    float3 col = mix(a, b, m);
+    if (u.melt < 0.999) {                                        // the desktop's colours seed the trails
+        float2 duv = float2(u.mirror > 0.5 ? 1.0 - in.uv.x : in.uv.x, in.uv.y);
+        float3 dk = pow(desk.sample(ls, duv).rgb, float3(2.2));
+        col += dk * 0.035 * (1.0 - u.melt) * (1.0 - u.melt) * k60;
+    }
+    return float4(min(col, float3(6.0)), 1.0);
 }
 
 // ================================================================ pass 2: composite + grade
@@ -858,7 +910,8 @@ fragment float4 fpost(VOut in [[stage_in]],
                       constant SceneP &A [[buffer(2)]],
                       constant SceneP &B [[buffer(3)]],
                       constant float4 *bursts [[buffer(4)]],
-                      texture2d<float> src [[texture(0)]]) {
+                      texture2d<float> src [[texture(0)]],
+                      texture2d<float> desk [[texture(1)]]) {
     constexpr sampler ls(address::clamp_to_edge, filter::linear);
     float2 uv = in.uv;
     if (u.mirror > 0.5) uv.x = 1.0 - uv.x;
@@ -866,7 +919,7 @@ fragment float4 fpost(VOut in [[stage_in]],
     float2 p = screenP(uv, u);
     float m = u.mix;
 
-    float ca = mix(A.ca, B.ca, m);
+    float ca = mix(A.ca, B.ca, m) + 0.004 * u.width;         // wide stereo spreads the fringes
     float3 trails;
     trails.r = src.sample(ls, uv - d * ca).r;
     trails.g = src.sample(ls, uv).g;
@@ -885,12 +938,23 @@ fragment float4 fpost(VOut in [[stage_in]],
     if (m > 0.001) b = scenePost(B, p, trails, bloom, u, bursts);
     float3 col = mix(a, b, m);
 
-    // grade: ACES-ish tonemap, vignette, grain, gamma, fade-in
+    // song structure: a build drains the colour, the drop floods it back with a surge of bloom
+    col += bloom * 0.1 * u.release;
+    col = max(mix(float3(luma(col)), col, 1.0 - 0.45 * u.tension + 0.35 * u.release), 0.0);
+
+    // grade: ACES-ish tonemap, vignette (tunnel vision in a build, wide open on the drop), grain, gamma, fade-in
     col = saturate((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14));
-    col *= 1.0 - 0.65 * smoothstep(0.25, 0.85, length(d) * 1.2);
+    float vin = 0.25 - 0.12 * u.tension + 0.1 * u.release, vout = 0.85 - 0.3 * u.tension + 0.15 * u.release;
+    col *= 1.0 - (0.65 + 0.2 * u.tension - 0.25 * u.release) * smoothstep(vin, vout, length(d) * 1.2);
+    col = mix(col, col * float3(0.9, 0.97, 1.1), 0.5 * u.minor * (1.0 - smoothstep(0.0, 0.45, luma(col))));   // minor: cooler shadows
     float gr = hash21(in.pos.xy + float2(fract(u.time * 7.13) * 1000.0, 0.0)) - 0.5;
     col += gr * 0.025 * (0.3 + col);
     col = pow(max(col, 0.0), float3(1.0 / 2.2));
     col *= u.fade;
+    if (u.melt < 0.999) {                                        // the session opened on the desktop
+        float w;
+        float3 dk = meltDesktop(in.uv, col, u, desk, w);
+        col = mix(col, dk, w);
+    }
     return float4(col, 1.0);
 }
