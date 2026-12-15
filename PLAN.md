@@ -131,7 +131,7 @@ boundary by about 1.5–3 s, which is fine for a soft director.
   before.
 - One extra 2048-point FFT on the side signal (L−R)/2. With X_L = X_M + X_S and X_R = X_M − X_S:
   - Per band, the **pan** is (E_R − E_L)/(E_R + E_L) ∈ [−1, 1]. This is the inter-channel level
-    difference that a pan-pot creates. Avendano & Jot's panning index is the per-bin refinement of
+    difference that a pan-pot creates. Avendano's panning index is the per-bin refinement of
     the same idea.
   - Per band, **width** is E_S/(E_M + E_S). Wide pads and reverb read as wide, and centred kick and
     vocal as narrow.
@@ -214,7 +214,7 @@ boundary by about 1.5–3 s, which is fine for a soft director.
 - Fujishima PCP chord recognition. https://ccrma.stanford.edu/~jos/mus423h/Real_Time_Chord_Recognition_Musical.html
 - Chroma features. https://en.wikipedia.org/wiki/Chroma_feature
 - Clavier à lumières, Scriabin's colour circle. https://en.wikipedia.org/wiki/Clavier_%C3%A0_lumi%C3%A8res
-- Avendano & Jot, frequency-domain upmix and panning index. https://www.ee.columbia.edu/~dpwe/papers/Aven03-unmix.pdf
+- Avendano, *Frequency-domain source identification and manipulation in stereo mixes*, WASPAA 2003 (the panning index). https://www.ee.columbia.edu/~dpwe/papers/Aven03-unmix.pdf
 
 ## Status (2026-12-01): all four built, installed, commit 21757fa
 
